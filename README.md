@@ -5,6 +5,8 @@
 
 ![界面预览](docs/screenshot.png)
 
+**下载成品**：到 [Releases](https://github.com/kongchengll/media-cover/releases) 下载 `media-cover-*.fpk` 直接安装。
+
 > 第三方社区应用，与飞牛官方无关。影视版本更新后若数据库结构或目录变化，可能需要适配。
 
 ## 功能
