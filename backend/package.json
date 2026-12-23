@@ -1,6 +1,6 @@
 {
   "name": "media-cover-server",
-  "version": "1.0.0",
+  "version": "1.2.0",
   "private": true,
   "description": "影视封面套件后端服务",
   "main": "server.js",
@@ -10,8 +10,11 @@
   "dependencies": {
     "express": "^4.19.2",
     "gifenc": "^1.0.3",
-    "node-cron": "^3.0.3",
+    "node-cron": "^4.6.0",
     "playwright": "^1.63.0",
-    "sharp": "^0.33.4"
+    "sharp": "^0.35.6"
+  },
+  "engines": {
+    "node": ">=20.9"
   }
 }

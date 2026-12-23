@@ -129,7 +129,7 @@ node scripts/build.js
 
 前置条件：
 
-- Node.js ≥ 18（开发使用 v22）
+- Node.js ≥ 20.9（开发使用 v22；sharp 0.35 的要求）
 - `fnpack`（v1.2.x）在 PATH 中，或放到 `tools/fnpack.exe`（本地可执行文件不提交）
 - 已安装 `backend/node_modules`（`cd backend && npm install`）
 - `backend/fonts/` 中已有字体（见上）
