@@ -1,0 +1,14 @@
+{
+  ".url": {
+    "media-cover.main": {
+      "title": "影视封面套件",
+      "icon": "images/icon_{0}.png",
+      "type": "iframe",
+      "protocol": "",
+      "gatewayPrefix": "/app/media-cover",
+      "gatewaySocket": "app.sock",
+      "url": "/app/media-cover",
+      "allUsers": true
+    }
+  }
+}

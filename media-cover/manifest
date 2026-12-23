@@ -1,0 +1,17 @@
+appname=media-cover
+version=1.2.0
+display_name=影视封面套件
+desc=自动生成并写入飞牛影视媒体库封面（1920x1080）。六种封面风格：海报叠放 / 全屏海报 / 海报墙 / 居中标题 / 左右分栏 / 胶片长条；影片海报按入库时间从最近降序选取；支持 PNG/JPG/动态GIF 上传与自选保存目录。
+source=thirdparty
+platform=x86
+maintainer=media-cover
+maintainer_url=https://github.com/kongchengll/media-cover
+distributor=media-cover
+distributor_url=https://github.com/kongchengll/media-cover
+os_min_version=1.2.0
+desktop_uidir=ui
+desktop_applaunchname=media-cover.main
+ctl_stop=true
+checkport=false
+install_dep_apps=nodejs_v22:python312
+changelog=1.2.0：修复运行日志随内容无限拉高（改为固定高度内部滚动）；立即更新增加 10 秒倒计时确认封面生效；定时更新支持自定义时间；新增媒体入库监听，检测到新影片/剧集自动更新封面。

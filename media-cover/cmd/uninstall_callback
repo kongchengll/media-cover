@@ -1,0 +1,3 @@
+#!/bin/bash
+# 卸载清理：停止服务（由系统先调用 uninstall_init）
+exit 0

@@ -1,0 +1,22 @@
+{
+  "enabled": true,
+  "cron": "0 1 * * *",
+  "mediaDirs": [],
+  "metaDir": "",
+  "outputDir": "",
+  "outputFormat": "png",
+  "style": "cards",
+  "titleConfig": {},
+  "watchEnabled": false,
+  "watchIntervalMin": 3,
+  "watchCooldownMin": 10,
+  "fonts": {
+    "zh": "chaohei.ttf",
+    "en": "chaohei.ttf"
+  },
+  "mediaUser": "",
+  "mediaPass": "",
+  "apiBase": "http://localhost:8096",
+  "updateNow": false,
+  "autoWrite": true
+}

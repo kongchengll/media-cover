@@ -1,0 +1,20 @@
+#!/bin/bash
+# 安装后：确保数据目录存在 + 安装 Playwright Chromium（供模拟真人操作使用）
+# 依赖运行时 nodejs_v22：探测 /var/apps 与 /vol*/@appcenter 两种布局
+NODE_RUNTIME=""
+for d in /var/apps/nodejs_v22/target/bin /vol*/@appcenter/nodejs_v22/target/bin; do
+    if [ -x "${d}/node" ]; then NODE_RUNTIME="${d}"; break; fi
+done
+if [ -n "${NODE_RUNTIME}" ]; then
+    export PATH="${NODE_RUNTIME}:$PATH"
+fi
+mkdir -p "$TRIM_PKGETC"
+mkdir -p "$TRIM_PKGVAR"
+
+cd "$TRIM_APPDEST/server" || exit 0
+if [ -d "node_modules/playwright" ]; then
+  # 安装 chromium 浏览器（--with-deps 会补系统依赖）；失败不影响安装，界面可正常使用直写路径
+  npx playwright install chromium --with-deps >> "$TRIM_PKGVAR/install.log" 2>&1 || \
+    npx playwright install chromium >> "$TRIM_PKGVAR/install.log" 2>&1 || true
+fi
+exit 0

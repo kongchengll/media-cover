@@ -1,0 +1,12 @@
+# 统一换行符，避免 Windows 检出后 shell 脚本带 CRLF 无法在 fnOS 上执行
+* text=auto eol=lf
+
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.ttf binary
+*.otf binary
+*.fpk binary
+*.exe binary

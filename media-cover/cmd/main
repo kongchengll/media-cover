@@ -1,0 +1,116 @@
+#!/bin/bash
+# 影视封面套件 - 运行控制
+# 服务进程：node server.js（监听 ${TRIM_APPDEST}/app.sock 供统一网关转发）
+
+: "${TRIM_PKGVAR:=${TRIM_APPDEST}/var}"
+
+LOG_FILE="${TRIM_PKGVAR}/server.log"
+PID_FILE="${TRIM_PKGVAR}/server.pid"
+
+# 依赖运行时 nodejs_v22：路径随 fnOS 版本/存储池布局不同，逐个探测
+# （旧版 /var/apps，新版按卷挂载 /vol*/@appcenter）
+find_node_bin() {
+    for d in /var/apps/nodejs_v22/target/bin /vol*/@appcenter/nodejs_v22/target/bin; do
+        if [ -x "${d}/node" ]; then
+            echo "${d}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+NODE_RUNTIME="$(find_node_bin)"
+
+log_msg() {
+    echo "$(date '+%Y-%m-%d %H:%M:%S') - $1" >> "${LOG_FILE}" 2>/dev/null
+}
+
+# 确保数据目录存在
+mkdir -p "${TRIM_PKGVAR}" 2>/dev/null
+
+# 将 Node.js 运行时加入 PATH（install_dep_apps=nodejs_v22）
+if [ -n "${NODE_RUNTIME}" ]; then
+    export PATH="${NODE_RUNTIME}:$PATH"
+fi
+
+check_process() {
+    local pid=$1
+    if [ -n "${pid}" ] && kill -0 "${pid}" 2>/dev/null; then
+        return 0
+    fi
+    return 1
+}
+
+status() {
+    if [ -f "${PID_FILE}" ]; then
+        pid=$(head -n 1 "${PID_FILE}" | tr -d '[:space:]')
+        if check_process "${pid}"; then
+            return 0
+        fi
+        rm -f "${PID_FILE}"
+    fi
+    return 1
+}
+
+start_process() {
+    if status; then
+        return 0
+    fi
+    if ! command -v node >/dev/null 2>&1; then
+        echo "Node.js 运行时未找到，请确认已在应用中心安装 nodejs_v22。" > "${TRIM_TEMP_LOGFILE}"
+        log_msg "node not found in PATH: $PATH"
+        return 1
+    fi
+    cd "${TRIM_APPDEST}/server" || {
+        echo "服务目录不存在: ${TRIM_APPDEST}/server" > "${TRIM_TEMP_LOGFILE}"
+        return 1
+    }
+    nohup node server.js >> "${LOG_FILE}" 2>&1 &
+    echo $! > "${PID_FILE}"
+    log_msg "Started node server.js (pid $!)"
+    sleep 1
+    if status; then
+        return 0
+    fi
+    echo "服务启动失败，请查看日志: ${LOG_FILE}" > "${TRIM_TEMP_LOGFILE}"
+    return 1
+}
+
+stop_process() {
+    if [ -f "${PID_FILE}" ]; then
+        pid=$(head -n 1 "${PID_FILE}" | tr -d '[:space:]')
+        if check_process "${pid}"; then
+            kill -TERM "${pid}" 2>/dev/null
+            local count=0
+            while check_process "${pid}" && [ $count -lt 10 ]; do
+                sleep 1
+                count=$((count + 1))
+            done
+            if check_process "${pid}"; then
+                kill -KILL "${pid}" 2>/dev/null
+            fi
+        fi
+        rm -f "${PID_FILE}"
+    fi
+    log_msg "Stopped"
+    return 0
+}
+
+case "$1" in
+start)
+    start_process
+    ;;
+stop)
+    stop_process
+    ;;
+status)
+    if status; then
+        exit 0
+    fi
+    exit 3
+    ;;
+*)
+    echo "Usage: $0 {start|stop|status}"
+    exit 1
+    ;;
+esac

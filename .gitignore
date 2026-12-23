@@ -1,0 +1,25 @@
+# 依赖
+node_modules/
+
+# 构建产物
+media-cover.fpk
+media-cover/app/server/
+backend/public/
+tools/
+
+# 运行期数据
+backend/data/
+backend/lib/data/
+backend/lib/config/config.json
+test-data/
+*.log
+
+# 字体（版权原因不随仓库分发，见 README「字体」一节）
+backend/fonts/*.ttf
+backend/fonts/*.otf
+
+# 系统 / 编辑器
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

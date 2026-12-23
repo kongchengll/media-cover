@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="dark light" />
+  <title>影视封面套件</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ctext y='26' font-size='26'%3E%F0%9F%8E%AC%3C/text%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="css/style.css" />
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <div class="logo" aria-hidden="true">🎬</div>
+        <div class="brand-text">
+          <h1>影视封面套件</h1>
+          <p class="subtitle">为飞牛影视生成并应用媒体库封面</p>
+        </div>
+      </div>
+      <div class="actions">
+        <button id="btnSave" class="btn btn-ghost" type="button">保存设置</button>
+        <button id="btnRun" class="btn btn-primary btn-lg" type="button">
+          <span class="btn-dot" aria-hidden="true"></span>立即更新封面
+        </button>
+      </div>
+    </header>
+
+    <main class="layout">
+      <!-- 第一行：账号 + 封面设置（并排等高） -->
+      <div class="row row-top">
+        <section class="panel panel-account">
+          <div class="panel-head">
+            <h2><span class="panel-ico" aria-hidden="true">🔑</span>影视账号</h2>
+            <span class="panel-sub">登录成功后可自动扫描媒体库</span>
+          </div>
+          <div class="field">
+            <label for="mediaWebUrl">影视网页地址</label>
+            <input id="mediaWebUrl" type="text" value="http://localhost:8005" placeholder="http://localhost:8005" autocomplete="off" />
+          </div>
+          <div class="field">
+            <label for="mediaUser">影视账号（需管理员权限）</label>
+            <input id="mediaUser" type="text" placeholder="请输入管理员账号" autocomplete="username" />
+          </div>
+          <div class="field">
+            <div class="label-row">
+              <label for="mediaPass">影视密码</label>
+              <button id="btnClearPass" class="btn-link" type="button" hidden>清除已保存密码</button>
+            </div>
+            <div class="pass-wrap">
+              <input id="mediaPass" type="password" placeholder="请输入密码" autocomplete="current-password" />
+              <button id="btnTogglePass" class="btn-icon" type="button" title="显示/隐藏密码" aria-label="显示或隐藏密码">👁</button>
+            </div>
+          </div>
+          <button id="btnTestAuth" class="btn btn-ghost btn-block" type="button">登录并自动扫描媒体库</button>
+          <p class="hint">自动登录影视 → 读取并填充媒体库目录，无需手动填写路径</p>
+        </section>
+
+        <section class="panel">
+          <div class="panel-head">
+            <h2><span class="panel-ico" aria-hidden="true">⚙️</span>封面设置</h2>
+            <span class="panel-sub">自动应用与输出位置</span>
+          </div>
+          <div class="row-toggle">
+            <label class="row-main">
+              <input id="autoWrite" type="checkbox" checked />
+              <span>生成后自动应用到影视媒体库</span>
+            </label>
+          </div>
+          <div class="row-toggle">
+            <label class="row-main">
+              <input id="autoDaily" type="checkbox" checked />
+              <span>每天定时自动更新</span>
+            </label>
+            <input id="dailyTime" class="row-time" type="time" value="01:00" aria-label="每天更新时间" />
+          </div>
+          <div class="row-toggle">
+            <label class="row-main">
+              <input id="autoWatch" type="checkbox" />
+              <span>检测到新媒体入库时自动更新</span>
+            </label>
+            <select id="watchInterval" class="row-select" aria-label="入库检测间隔">
+              <option value="1">每 1 分钟</option>
+              <option value="3" selected>每 3 分钟</option>
+              <option value="5">每 5 分钟</option>
+              <option value="10">每 10 分钟</option>
+              <option value="30">每 30 分钟</option>
+            </select>
+          </div>
+          <p class="hint hint-tight" id="watchHint">按间隔扫描媒体库根目录，发现新增影片/剧集即自动更新封面；触发后有冷却，避免批量拷贝反复执行。</p>
+
+          <div class="field field-gap">
+            <label for="outputFormat">封面格式（按所选格式上传到影视）</label>
+            <select id="outputFormat">
+              <option value="png">PNG（无损）</option>
+              <option value="jpg">JPG / JPEG（体积小）</option>
+              <option value="gif">动态 GIF（缓慢推镜动画）</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="outputDir">封面另存目录（可选，留空用默认）</label>
+            <input id="outputDir" type="text" placeholder="如 /vol1/1000/封面输出" autocomplete="off" />
+            <p class="hint">生成封面会按所选格式上传到影视媒体库，并另存一份到该目录</p>
+          </div>
+        </section>
+      </div>
+
+      <!-- 第二行：封面风格（整行铺开） -->
+      <section class="panel">
+        <div class="panel-head">
+          <h2><span class="panel-ico" aria-hidden="true">🎨</span>封面风格</h2>
+          <span class="panel-sub">共 6 种 · 点击样片切换，选中后立即生效</span>
+        </div>
+        <div id="styleGrid" class="style-grid" role="radiogroup" aria-label="封面风格"></div>
+      </section>
+
+      <!-- 第三行：历史记录 + 运行日志（并排等高） -->
+      <div class="row row-bottom">
+        <section class="panel panel-history">
+          <div class="panel-head">
+            <h2><span class="panel-ico" aria-hidden="true">🕘</span>历史记录</h2>
+            <button id="btnClearHistory" class="btn-link" type="button">清空</button>
+          </div>
+          <div class="run-state">
+            <span id="runningLine" class="state-pill">空闲</span>
+            <span class="state-meta" id="historyMeta">暂无更新记录</span>
+          </div>
+          <div class="history-wrap">
+            <table class="history-table">
+              <thead>
+                <tr>
+                  <th>时间</th>
+                  <th>触发</th>
+                  <th class="num">封面</th>
+                  <th class="num">已更新</th>
+                  <th class="num">错误</th>
+                  <th class="num">耗时</th>
+                  <th class="note-col">说明</th>
+                </tr>
+              </thead>
+              <tbody id="historyBody"></tbody>
+            </table>
+            <p class="empty-hint" id="historyEmpty">暂无历史记录，执行一次更新后会在此展示</p>
+          </div>
+        </section>
+
+        <section class="panel panel-log">
+          <div class="panel-head">
+            <h2><span class="panel-ico" aria-hidden="true">📜</span>运行日志</h2>
+            <span class="panel-sub">最近 60 行</span>
+          </div>
+          <div id="logBox" class="log-box" role="log" aria-live="polite"></div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <!-- 更新倒计时：确保封面在影视端生效 -->
+  <div id="runModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="runTitle" hidden>
+    <div class="modal-card">
+      <div class="count-ring">
+        <svg viewBox="0 0 120 120" aria-hidden="true">
+          <circle class="ring-bg" cx="60" cy="60" r="52"></circle>
+          <circle class="ring-bar" id="ringBar" cx="60" cy="60" r="52"></circle>
+        </svg>
+        <span class="count-num" id="countNum">10</span>
+      </div>
+      <h3 id="runTitle">正在生成并写入封面</h3>
+      <p class="modal-sub" id="runSub">请保持页面打开，稍候封面会在影视端生效…</p>
+    </div>
+  </div>
+
+  <script src="js/app.js"></script>
+</body>
+</html>
