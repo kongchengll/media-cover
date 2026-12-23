@@ -105,8 +105,8 @@ node server.js            # 默认监听 5170：http://localhost:5170/
 
 - 未设置 `TRIM_APPDEST` 时以本地 TCP 模式运行（`PORT`，默认 5170）；
   在 fnOS 上则监听 `${TRIM_APPDEST}/app.sock` 供统一网关转发
-- 前端源码在 `frontend/`，改完后同步到服务静态目录：
-  `rm -rf backend/public && cp -r frontend backend/public`（或直接 `node scripts/build.js`）
+- 前端源码在 `frontend/`；未构建时服务自动回退读取该目录。构建后静态文件在 `backend/public/`，
+  若已存在会优先使用，改完前端记得同步：`rm -rf backend/public && cp -r frontend backend/public`（或直接 `node scripts/build.js`）
 - 配置：本地读取 `backend/lib/config/config.json`；飞牛上为 `${TRIM_PKGETC}/config.json`
 - 历史记录：本地 `backend/lib/data/history.json`；飞牛上为 `${TRIM_PKGVAR}/history.json`
 

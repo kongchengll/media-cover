@@ -49,7 +49,9 @@ function log(msg) {
 }
 
 // ============ 静态资源 ============
-const publicDir = path.join(__dirname, "public");
+// 构建后前端在 server/public；本地未构建时直接回退到仓库的 frontend/ 源码
+const builtPublic = path.join(__dirname, "public");
+const publicDir = fs.existsSync(builtPublic) ? builtPublic : path.join(__dirname, "..", "frontend");
 app.use(`${GATEWAY_PREFIX}/`, express.static(publicDir));
 app.use("/", express.static(publicDir));
 
