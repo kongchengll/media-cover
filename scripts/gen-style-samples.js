@@ -44,9 +44,13 @@ const FAKE = [
 ];
 
 function fontFace() {
-  const dir = covergen.resolveFontDir();
-  const f = ["chaohei.ttf", "yasong.ttf"].map((n) => path.join(dir, n)).find((p) => fs.existsSync(p));
-  return f ? `@font-face{font-family:'F';src:url('file://${f.replace(/\\/g, "/")}')}` : "";
+  // 字体已在 covergen → fonts.init() 里注册到 fontconfig，这里只取族名
+  return "";
+}
+
+/** 合成海报使用的字体族名（与封面标题同一字体） */
+function fontFamily() {
+  return require("../backend/lib/fonts").init().family;
 }
 
 async function makePoster(title, c1, c2, i) {
@@ -80,9 +84,9 @@ async function makePoster(title, c1, c2, i) {
     <rect x="${60 + (i % 4) * 90}" y="${120 + (i % 3) * 50}" width="${26 + (i % 4) * 10}" height="${420}" fill="rgba(255,255,255,0.10)" transform="rotate(${-rot * 0.6} 300 400)"/>
   </g>
   <rect width="${w}" height="${h}" fill="url(#v)"/>
-  <text x="${w / 2}" y="${Math.round(h * 0.54)}" font-family="F" font-size="70" fill="rgba(255,255,255,0.94)" font-weight="bold" text-anchor="middle" letter-spacing="4">${title}</text>
-  <text x="${w / 2}" y="${Math.round(h * 0.54) + 46}" font-family="F" font-size="20" fill="rgba(255,255,255,0.62)" text-anchor="middle" letter-spacing="10">FILM</text>
-  <text x="${w / 2}" y="${h - 60}" font-family="F" font-size="22" fill="rgba(255,255,255,0.55)" text-anchor="middle" letter-spacing="6">SAMPLE ${String(i + 1).padStart(2, "0")}</text>
+  <text x="${w / 2}" y="${Math.round(h * 0.54)}" font-family="${fontFamily()}" font-size="70" fill="rgba(255,255,255,0.94)" font-weight="bold" text-anchor="middle" letter-spacing="4">${title}</text>
+  <text x="${w / 2}" y="${Math.round(h * 0.54) + 46}" font-family="${fontFamily()}" font-size="20" fill="rgba(255,255,255,0.62)" text-anchor="middle" letter-spacing="10">FILM</text>
+  <text x="${w / 2}" y="${h - 60}" font-family="${fontFamily()}" font-size="22" fill="rgba(255,255,255,0.55)" text-anchor="middle" letter-spacing="6">SAMPLE ${String(i + 1).padStart(2, "0")}</text>
 </svg>`;
   return sharp(Buffer.from(svg)).jpeg({ quality: 88 }).toBuffer();
 }

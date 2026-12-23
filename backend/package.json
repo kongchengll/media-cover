@@ -1,6 +1,6 @@
 {
   "name": "media-cover-server",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "private": true,
   "description": "影视封面套件后端服务",
   "main": "server.js",

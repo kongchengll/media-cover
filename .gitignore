@@ -14,9 +14,10 @@ backend/lib/config/config.json
 test-data/
 *.log
 
-# 字体（版权原因不随仓库分发，见 README「字体」一节）
-backend/fonts/*.ttf
-backend/fonts/*.otf
+# 自备商业字体不入库（仓库自带 Noto Sans SC，OFL 协议，已提交）
+backend/fonts/chaohei.ttf
+backend/fonts/chaohei.otf
+backend/fonts/yasong.ttf
 
 # 系统 / 编辑器
 .DS_Store

@@ -80,11 +80,12 @@ backend/                      # 后端源码（Express）
     scanner.js                # 媒体库扫描、海报识别
     covergen.js               # 六种风格封面生成 + 编码（png/jpg/gif）
     writer.js                 # 直写 trimmedia.db + img + 清缓存
+    fonts.js                  # 字体注册（fontconfig 配置 + 读取字体族名）
     uiupdater.js              # Playwright 界面兜底
     history.js                # 运行历史持久化
     watcher.js                # 入库监听（轮询快照）
     apiclient.js              # Jellyfin 兼容 API 客户端（历史遗留，当前未引用）
-  fonts/                      # 字体（不提交，见「字体」）
+  fonts/                      # 自带字体 Noto Sans SC（OFL，见「字体」）
 frontend/                     # WebUI（原生 HTML/CSS/JS）
   images/styles/*.png         # 六种风格样片
 scripts/
@@ -112,13 +113,14 @@ node server.js            # 默认监听 5170：http://localhost:5170/
 
 ## 字体
 
-`backend/fonts/` 不随仓库分发（原字体为商业字库，无再分发授权）。
-请自行放入任一 `.ttf` / `.otf` 中文字体：
+仓库自带**思源黑体 / Noto Sans SC Bold**（`backend/fonts/NotoSansSC-Bold.otf`，SIL Open Font License 1.1，
+许可证见 `backend/fonts/OFL.txt`），构建时随包分发，开箱即用。
 
-- 优先使用 `backend/fonts/chaohei.ttf`，找不到时回退到目录中第一个 `.ttf/.otf`
-- 建议使用可商用的开源字体（如思源黑体 / Noto Sans SC）
+替换字体：
 
-缺少字体的影响：封面标题中文会变成空白或方框，其余功能正常。
+- 把自己的字体放到 `backend/fonts/`，命名 `chaohei.ttf` / `chaohei.otf` 会优先使用；
+  否则回退到 `NotoSansSC-Bold.otf`，再回退到目录中按文件名排序的第一个 `.ttf/.otf`
+- 若放入商业字体请勿提交到仓库（`.gitignore` 已忽略 `chaohei.*` / `yasong.ttf`）
 
 ## 构建
 
@@ -132,7 +134,6 @@ node scripts/build.js
 - Node.js ≥ 20.9（开发使用 v22；sharp 0.35 的要求）
 - `fnpack`（v1.2.x）在 PATH 中，或放到 `tools/fnpack.exe`（本地可执行文件不提交）
 - 已安装 `backend/node_modules`（`cd backend && npm install`）
-- `backend/fonts/` 中已有字体（见上）
 
 说明：
 

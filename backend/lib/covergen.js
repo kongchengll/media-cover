@@ -13,13 +13,17 @@
  */
 const fs = require("fs");
 const path = require("path");
+// 必须在 sharp 之前注册字体（写 fontconfig 配置），否则中文会渲染成方框
+const fonts = require("./fonts");
+const fontInfo = fonts.init();
 const sharp = require("sharp");
 
 let gifenc = null;
 try { gifenc = require("gifenc"); } catch (e) { gifenc = null; }
 
-const FONT_ZH = "CoverZH";
-const FONT_EN = "CoverEN";
+// librsvg 不认 @font-face，这里用 fontconfig 里的真实字体族名
+const FONT_ZH = fontInfo.family;
+const FONT_EN = fontInfo.family;
 
 const FORMATS = ["png", "jpg", "gif"];
 function normalizeFormat(f) {
@@ -45,27 +49,12 @@ function normalizeStyle(s) {
   return "cards";
 }
 
-let fontCache = { zh: null, en: null };
 function resolveFontDir() {
-  if (process.env.TRIM_APPDEST) {
-    const p = path.join(process.env.TRIM_APPDEST, "server", "fonts");
-    if (fs.existsSync(p)) return p;
-  }
-  return path.join(__dirname, "..", "fonts");
+  return fonts.fontDir();
 }
-function loadFont(name) {
-  const dir = resolveFontDir();
-  for (const c of [path.join(dir, name), path.join(dir, name.replace(/\.ttf$/, ".otf"))]) if (fs.existsSync(c)) return c;
-  try { const f = fs.readdirSync(dir).find((x) => /\.(ttf|otf)$/i.test(x)); if (f) return path.join(dir, f); } catch (e) {}
-  return null;
-}
+/** 字体通过 fontconfig 注册后，SVG 内无需再写 @font-face（librsvg 也不支持） */
 function getFontFace() {
-  if (!fontCache.zh) fontCache.zh = loadFont("chaohei.ttf");
-  if (!fontCache.en) fontCache.en = loadFont("chaohei.ttf");
-  const faces = [];
-  if (fontCache.zh) faces.push(`@font-face{font-family:'${FONT_ZH}';src:url('file://${fontCache.zh.replace(/\\/g, "/")}')}`);
-  if (fontCache.en) faces.push(`@font-face{font-family:'${FONT_EN}';src:url('file://${fontCache.en.replace(/\\/g, "/")}')}`);
-  return faces.join("");
+  return "";
 }
 function esc(s) {
   return String(s == null ? "" : s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
