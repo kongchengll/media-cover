@@ -8,22 +8,27 @@ const path = require("path");
 
 const ROOT = __dirname;
 const DEFAULT_CONFIG = {
-  enabled: true,
+  enabled: false,
+  watchEnabled: false,
+  watchIntervalMin: 3,
+  watchCooldownMin: 10,
+  autoWrite: false,
+  libraryOptions: {},
+  mediaNames: {},
+  mediaWebUrl: "http://localhost:8005",
   cron: "0 1 * * *",
   mediaDirs: [],
   metaDir: "",
   outputDir: "",
   // 导出图片格式：png / jpg / gif（gif 为动态封面）
   outputFormat: "png",
-  style: "cards",
+  style: "petals",
+  // 封面背景：blur=媒体封面高斯模糊（默认） / solid=纯色渐变
+  background: "blur",
   titleConfig: {},
-  // 媒体入库监听（轮询）：开启后检测到新增影片/剧集自动更新封面
-  watchEnabled: false,
-  watchIntervalMin: 3,
-  watchCooldownMin: 10,
   fonts: {
-    zh: "chaohei.ttf",
-    en: "chaohei.ttf",
+    zh: "NotoSansSC-Bold.otf",
+    en: "NotoSansSC-Bold.otf",
   },
   // 影视账号（Jellyfin 兼容 API 登录用）
   mediaUser: "",
@@ -61,7 +66,9 @@ function loadConfig() {
 function saveConfig(cfg) {
   const dir = configDir();
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(configPath(), JSON.stringify(cfg, null, 2), "utf8");
+  const tmp = configPath() + ".tmp";
+  fs.writeFileSync(tmp, JSON.stringify(cfg, null, 2), {mode:0o600});
+  fs.renameSync(tmp, configPath());
   return cfg;
 }
 

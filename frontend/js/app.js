@@ -1,456 +1,409 @@
-/* 影视封面套件 - 前端逻辑 */
-(function () {
-  const $ = (id) => document.getElementById(id);
-
-  // 网关前缀：从当前页面路径动态提取（如 /app/media-cover）
-  const BASE = (() => {
-    const m = window.location.pathname.match(/^(\/app\/[^/]+)/);
-    return m ? m[1] : "";
-  })();
-
-  // 风格定义（样片图打包在 images/styles/）
-  const STYLES = [
-    { id: "cards", name: "海报叠放", desc: "扇形叠放海报" },
-    { id: "backdrop", name: "全屏海报", desc: "整幅剧照铺底" },
-    { id: "grid", name: "海报墙", desc: "斜向海报网格" },
-    { id: "center", name: "居中标题", desc: "纯色大字" },
-    { id: "split", name: "左右分栏", desc: "色块 + 主视觉" },
-    { id: "film", name: "胶片长条", desc: "胶片带横向排列" },
-  ];
-  // 旧风格 id → 新风格 兼容映射
-  const STYLE_ALIAS = {
-    collage: "cards", "poster-wall": "cards", tilted: "cards", filmstrip: "film",
-    poster: "cards", featured: "cards", spotlight: "cards", cinematic: "cards",
-    wide: "backdrop", minimal: "backdrop", gradient: "backdrop",
-    fullscreen: "backdrop", glass: "backdrop",
+(() => {
+  'use strict';
+  const $ = id=>document.getElementById(id);
+  const $$ = sel=>[...document.querySelectorAll(sel)];
+  const base=(location.pathname.match(/^\/app\/[^/]+/)?.[0]||'')+'/api/';
+  const styles={
+    petals:'柔彩扇形',diagonal:'斜切主视觉',columns:'直列海报墙',grid:'倾斜海报墙',cards:'圆角叠卡',showcase:'横幅海报列',
+    triptych:'三幕剧照',backdrop:'沉浸影院',center:'柔雾居中',filmstrip:'胶片票根',mosaic:'满屏拼贴',duotone:'双色光影',
   };
-  function normStyle(s) {
-    const v = String(s || "").toLowerCase();
-    if (STYLES.some((x) => x.id === v)) return v;
-    return STYLE_ALIAS[v] || STYLES[0].id;
+  const defaults={style:'petals',background:'blur',blur:26,font:'sans',showEnglish:true,color:''};
+  let cfg, scope='', demo={}, dirty=false, busy=false, passwordSaved=false, passwordChanged=false, saving=false;
+  let revision=0, toastTimer, previewTimer, rendering=false, pending=false, currentUrl, currentFormat;
+  const dirs=()=>[...new Set($('mediaDirs').value.split(/\r?\n/).map(x=>x.trim()).filter(Boolean))];
+  const label=root=>cfg.mediaNames[root]||root.split(/[\\/]/).filter(Boolean).pop();
+  function notify(s) {
+    $('toast').textContent=s; $('toast').classList.add('show');clearTimeout(toastTimer);
+    toastTimer=setTimeout(()=>$('toast').classList.remove('show'),3200);
   }
-
-  const TRIGGER_LABEL = { manual: "手动", scheduled: "定时", "first-run": "首次", watch: "入库" };
-
-  const els = {
-    mediaWebUrl: $("mediaWebUrl"),
-    mediaUser: $("mediaUser"),
-    mediaPass: $("mediaPass"),
-    btnTogglePass: $("btnTogglePass"),
-    btnClearPass: $("btnClearPass"),
-    autoWrite: $("autoWrite"),
-    autoDaily: $("autoDaily"),
-    dailyTime: $("dailyTime"),
-    autoWatch: $("autoWatch"),
-    watchInterval: $("watchInterval"),
-    outputFormat: $("outputFormat"),
-    outputDir: $("outputDir"),
-    btnSave: $("btnSave"),
-    btnRun: $("btnRun"),
-    btnTestAuth: $("btnTestAuth"),
-    styleGrid: $("styleGrid"),
-    runningLine: $("runningLine"),
-    historyMeta: $("historyMeta"),
-    historyBody: $("historyBody"),
-    historyEmpty: $("historyEmpty"),
-    btnClearHistory: $("btnClearHistory"),
-    logBox: $("logBox"),
-    toast: $("toast"),
-    runModal: $("runModal"),
-    runTitle: $("runTitle"),
-    runSub: $("runSub"),
-    countNum: $("countNum"),
-    ringBar: $("ringBar"),
-  };
-
-  let selectedStyle = "cards";
-  let scannedDirs = [];
-  let toastTimer = null;
-  let hasSavedPass = false;    // 服务端已存密码（接口不再回传明文）
-  let clearPassFlag = false;   // 用户点了「清除已保存密码」
-
-  function showToast(msg, isErr) {
-    if (!els.toast) return;
-    els.toast.textContent = msg;
-    els.toast.className = "toast show" + (isErr ? " err" : "");
-    clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => { els.toast.className = "toast"; }, 2200);
+  async function api(endpoint,data) {
+    const r=await fetch(base+endpoint,data===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});
+    if(endpoint==='preview' && r.ok) return r;
+    const json=await r.json();
+    if(!json.ok) throw new Error(json.error||'请求失败');
+    return json.data;
   }
-
-  function debounce(fn, ms) {
-    let t = null;
-    return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); };
+  function changed() {
+    dirty=true;revision++;$('save').classList.add('dirty');$('save').disabled=saving;
   }
-
-  async function api(path, method = "GET", body) {
-    const res = await fetch(BASE + path, {
-      method,
-      headers: body ? { "Content-Type": "application/json" } : {},
-      body: body ? JSON.stringify(body) : undefined,
+  function theme(dark) {
+    document.documentElement.classList.toggle('dark',dark);$('theme').setAttribute('aria-pressed',String(dark));
+    try { localStorage.setItem('media-cover-theme',dark?'dark':'light'); } catch {}
+  }
+  let dark=matchMedia('(prefers-color-scheme: dark)').matches;
+  try { const t=localStorage.getItem('media-cover-theme');if(t) dark=t==='dark'; } catch {}
+  theme(dark);
+  $('theme').onclick=()=>theme(!document.documentElement.classList.contains('dark'));
+  function page(id) {
+    $$('[data-tab]').forEach(b=>{b.setAttribute('aria-pressed',String(b.dataset.tab===id));$(b.dataset.tab).hidden=b.dataset.tab!==id;});
+    if(id==='studio' && cfg) {syncScope();paint();preview();}
+    if(id==='jobs') refresh();
+    window.scrollTo(0,0);
+  }
+  $$('[data-tab]').forEach(b=>b.onclick=()=>page(b.dataset.tab));
+  function syncScope() {
+    const roots=dirs();
+    if(!roots.includes(scope)) scope='';
+    $('scope').replaceChildren(new Option('默认样式',''));
+    const names=roots.map(label);
+    roots.forEach((root,i)=>{
+      const n=names[i];const display=names.indexOf(n)===names.lastIndexOf(n)?n:root;
+      $('scope').add(new Option(display,root));
     });
-    const data = await res.json();
-    if (!data.ok) throw new Error(data.error || "请求失败");
-    return data.data;
+    $('scope').value=scope;updateButtons();
   }
-
-  // 渲染风格样片网格
-  function renderStyleGrid() {
-    els.styleGrid.innerHTML = "";
-    STYLES.forEach((s) => {
-      const card = document.createElement("button");
-      card.type = "button";
-      card.className = "style-card" + (s.id === selectedStyle ? " selected" : "");
-      card.setAttribute("role", "radio");
-      card.setAttribute("aria-checked", String(s.id === selectedStyle));
-      card.innerHTML = `
-        <div class="style-thumb"><img src="images/styles/${s.id}.png" alt="${s.name} 样片" loading="lazy" /></div>
-        <div class="style-meta">
-          <span class="style-name">${s.name}</span>
-          <span class="style-desc">${s.desc}</span>
-        </div>
-        <span class="check" aria-hidden="true">✓</span>`;
-      card.addEventListener("click", () => {
-        selectedStyle = s.id;
-        renderStyleGrid();
-        saveConfig(true);           // 选中即时生效（自动保存）
-        showToast(`已选择「${s.name}」`);
-      });
-      els.styleGrid.appendChild(card);
-    });
+  function values() {
+    const legacy=cfg.titleConfig?.[scope.split(/[\\/]/).pop()]||[];
+    return { ...defaults,...Object.fromEntries(Object.keys(defaults).map(k=>[k,cfg[k]??defaults[k]])),
+      ...(scope?{zhName:legacy[0]||'',enName:legacy[1]||'',...cfg.libraryOptions[scope]}:demo) };
   }
-
-  // 密码显示/隐藏
-  if (els.btnTogglePass) {
-    els.btnTogglePass.addEventListener("click", () => {
-      const isPass = els.mediaPass.type === "password";
-      els.mediaPass.type = isPass ? "text" : "password";
-      els.btnTogglePass.textContent = isPass ? "🙈" : "👁";
-      els.btnTogglePass.setAttribute("aria-label", isPass ? "隐藏密码" : "显示密码");
-    });
+  function set(key,value,delay=60) {
+    if(!cfg) return;
+    if(scope) {
+      cfg.libraryOptions[scope]??={};cfg.libraryOptions[scope][key]=value;
+    } else if(['zhName','enName'].includes(key)) {
+      demo[key]=value;
+    } else cfg[key]=value;
+    changed();
+    paint();preview(delay);
   }
-
-  // 清除已保存的影视密码
-  if (els.btnClearPass) {
-    els.btnClearPass.addEventListener("click", async () => {
-      clearPassFlag = true;
-      els.mediaPass.value = "";
-      await saveConfig(true);
-      showToast("已清除保存的密码");
-    });
+  function pressed(nodes,test) {for(const el of nodes) el.setAttribute('aria-pressed',String(test(el)));}
+  function paint() {
+    const v=values();
+    pressed($$('#styles button'),b=>b.dataset.id===v.style);
+    const rail=$('styles'), selected=rail.querySelector('[aria-pressed=true]');
+    if(selected && rail.scrollWidth>rail.clientWidth) {
+      const x=selected.getBoundingClientRect().left-rail.getBoundingClientRect().left;
+      if(x<0 || x+selected.offsetWidth>rail.clientWidth) rail.scrollLeft+=x-(rail.clientWidth-selected.offsetWidth)/2;
+    }
+    for (const id of ['font','background','format']) {
+      pressed($$('#'+id+' button'),b=>b.dataset.value===(id==='format'?cfg.outputFormat:v[id]));
+    }
+    $('zhName').placeholder=scope?label(scope):'电影';
+    for(const id of ['zhName','enName']) if(document.activeElement!==$(id)) $(id).value=v[id]||'';
+    $('showEnglish').checked=v.showEnglish;$('enName').disabled=!v.showEnglish;
+    $('blur').style.setProperty('--progress', ((v.blur-8)/56*100)+'%');
+    $('blur').value=v.blur;$('blurValue').value=v.blur;
+    const fixed=['backdrop','duotone','diagonal','showcase','triptych','mosaic'].includes(v.style);
+    $('backgroundLine').hidden=fixed;$('blurLine').hidden=fixed||v.background==='solid';
+    pressed($$('[data-color]'),b=>b.dataset.color===v.color);
+    const custom=v.color && !$$('[data-color]').some(b=>b.dataset.color===v.color);
+    $('custom').classList.toggle('on',!!custom);
+    $('custom').style.background=custom?v.color:'';
+    if(custom) $('color').value=v.color;
+    $('source').textContent=scope?label(scope):'示例 · '+(v.zhName||'电影');
+    $('reset').textContent=scope?'跟随默认':'重置样式';
+    updateButtons();
   }
-
-  /** cron（分 时 * * *）↔ HH:MM 互转 */
-  function cronToTime(expr) {
-    const m = /^\s*(\d{1,2})\s+(\d{1,2})\s+\*\s+\*\s+\*\s*$/.exec(String(expr || ""));
-    if (!m) return "01:00";
-    return pad2(Math.min(23, +m[2])) + ":" + pad2(Math.min(59, +m[1]));
+  for(const [id,name] of Object.entries(styles)) {
+    const btn=document.createElement('button');const img=new Image();const text=document.createElement('span');
+    img.src='images/styles/'+id+'.png';img.alt='';text.textContent=name;btn.dataset.id=id;
+    btn.append(img,text);$('styles').append(btn);btn.onclick=()=>set('style',id);
   }
-  function timeToCron(v) {
-    const m = /^(\d{1,2}):(\d{2})$/.exec(String(v || ""));
-    const h = m ? Math.min(23, +m[1]) : 1;
-    const mi = m ? Math.min(59, +m[2]) : 0;
-    return `${mi} ${h} * * *`;
-  }
-
-  /** 子控件随开关置灰 */
-  function syncRowStates() {
-    const dailyRow = els.dailyTime && els.dailyTime.closest(".row-toggle");
-    const watchRow = els.watchInterval && els.watchInterval.closest(".row-toggle");
-    if (dailyRow) dailyRow.classList.toggle("off", !els.autoDaily.checked);
-    if (watchRow) watchRow.classList.toggle("off", !els.autoWatch.checked);
-  }
-
-  function fillConfig(cfg) {
-    els.mediaWebUrl.value = cfg.mediaWebUrl || "http://localhost:8005";
-    els.mediaUser.value = cfg.mediaUser || "";
-    // 密码不回显：留空 = 保持服务端已存密码
-    els.mediaPass.value = "";
-    hasSavedPass = !!cfg.mediaPassSet;
-    clearPassFlag = false;
-    syncPassState();
-    els.autoWrite.checked = cfg.autoWrite !== false;
-    els.autoDaily.checked = cfg.enabled !== false;
-    els.dailyTime.value = cronToTime(cfg.cron || "0 1 * * *");
-    els.autoWatch.checked = cfg.watchEnabled === true;
-    els.watchInterval.value = String(cfg.watchIntervalMin || 3);
-    if (els.outputFormat) els.outputFormat.value = cfg.outputFormat || "png";
-    if (els.outputDir) els.outputDir.value = cfg.outputDir || "";
-    if (cfg.style) selectedStyle = normStyle(cfg.style);
-    if (cfg.mediaDirs) scannedDirs = cfg.mediaDirs;
-    syncRowStates();
-    renderStyleGrid();
-  }
-
-  function syncPassState() {
-    els.mediaPass.placeholder = hasSavedPass ? "已保存，留空则保持不变" : "请输入密码";
-    if (els.btnClearPass) els.btnClearPass.hidden = !hasSavedPass;
-  }
-
-  function collectConfig() {
-    const cfg = {
-      mediaDirs: scannedDirs,
-      mediaWebUrl: els.mediaWebUrl.value.trim() || "http://localhost:8005",
-      mediaUser: els.mediaUser.value.trim(),
-      autoWrite: els.autoWrite.checked,
-      style: selectedStyle,
-      outputFormat: els.outputFormat ? els.outputFormat.value : "png",
-      outputDir: els.outputDir ? els.outputDir.value.trim() : "",
-      cron: timeToCron(els.dailyTime.value),
-      enabled: els.autoDaily.checked,
-      watchEnabled: els.autoWatch.checked,
-      watchIntervalMin: Number(els.watchInterval.value) || 3,
-      titleConfig: {},
+  $('scope').onchange=e=>{scope=e.target.value;paint();preview();};
+  for(const id of ['font','background','format']) {
+    for(const b of $$('#'+id+' button')) b.onclick=()=>{
+      if(!cfg) return;
+      if(id==='format') {cfg.outputFormat=b.dataset.value;changed();paint();preview();}
+      else set(id,b.dataset.value);
     };
-    // 只有用户输入了新密码才提交；清空输入=保持原密码；点「清除」才显式传空串
-    if (els.mediaPass.value) cfg.mediaPass = els.mediaPass.value;
-    else if (clearPassFlag) cfg.mediaPass = "";
-    return cfg;
   }
-
-  async function saveConfig(silent) {
-    try {
-      const payload = collectConfig();
-      await api("/api/config", "POST", payload);
-      if (payload.mediaPass) { hasSavedPass = true; clearPassFlag = false; }
-      else if (clearPassFlag) { hasSavedPass = false; clearPassFlag = false; }
-      syncPassState();
-      if (!silent) showToast("设置已保存");
-    } catch (e) {
-      showToast("保存失败：" + e.message, true);
-    }
+  for(const btn of $$('[data-color]')) {
+    btn.style.backgroundColor=btn.dataset.color;btn.setAttribute('aria-label',btn.title);
+    btn.onclick=()=>set('color',btn.dataset.color);
   }
-  const saveSoon = debounce(() => saveConfig(true), 700);
-
-  function appendLog(line, cls) {
-    const div = document.createElement("div");
-    if (cls) div.className = cls;
-    div.textContent = line;
-    els.logBox.appendChild(div);
-    els.logBox.scrollTop = els.logBox.scrollHeight;
-  }
-
-  // ---------- 历史记录 ----------
-  function pad2(n) { return String(n).padStart(2, "0"); }
-
-  function fmtTime(iso) {
-    const d = new Date(iso);
-    if (isNaN(d.getTime())) return "—";
-    const sameYear = d.getFullYear() === new Date().getFullYear();
-    return (sameYear ? "" : d.getFullYear() + "-") + pad2(d.getMonth() + 1) + "-" + pad2(d.getDate()) +
-      " " + pad2(d.getHours()) + ":" + pad2(d.getMinutes());
-  }
-
-  function fmtDuration(ms) {
-    const s = Math.max(0, Math.round((ms || 0) / 1000));
-    if (s < 60) return s + "s";
-    const m = Math.floor(s / 60);
-    return m + "m" + pad2(s % 60) + "s";
-  }
-
-  function cell(text, cls) {
-    const td = document.createElement("td");
-    if (cls) td.className = cls;
-    td.textContent = text;
-    return td;
-  }
-
-  function renderHistory(data) {
-    const items = (data && data.items) || [];
-    els.historyBody.innerHTML = "";
-    els.historyEmpty.style.display = items.length ? "none" : "block";
-    const table = els.historyBody.closest("table");
-    if (table) table.style.display = items.length ? "" : "none";
-
-    items.forEach((e) => {
-      const tr = document.createElement("tr");
-      if (e.errorCount > 0) tr.className = "has-err";
-      tr.appendChild(cell(fmtTime(e.at)));
-      tr.appendChild(cell(TRIGGER_LABEL[e.trigger] || e.trigger || "手动", "trigger"));
-      tr.appendChild(cell(String(e.banners || 0), "num"));
-      tr.appendChild(cell(String(e.updates || 0), "num"));
-      tr.appendChild(cell(String(e.errorCount || 0), "num" + (e.errorCount ? " err" : "")));
-      tr.appendChild(cell(fmtDuration(e.durationMs), "num muted"));
-      const note = (e.errorSample && e.errorSample.length)
-        ? e.errorSample.join("；")
-        : (e.updates > 0 ? "已应用到影视媒体库" : "封面已生成");
-      tr.appendChild(cell(note, "note"));
-      els.historyBody.appendChild(tr);
-      if (e.errorSample && e.errorSample.length) tr.title = e.errorSample.join("\n");
-    });
-
-    if (data && data.total) {
-      els.historyMeta.textContent = `共 ${data.total} 次运行 · 累计更新 ${data.updated} 个媒体库` +
-        (data.failed ? ` · ${data.failed} 次异常` : "");
-    } else {
-      els.historyMeta.textContent = "暂无更新记录";
-    }
-  }
-
-  function renderStatus(data) {
-    const busy = !!data.running;
-    els.runningLine.textContent = busy ? "正在生成并写入封面…" : "空闲";
-    els.runningLine.classList.toggle("busy", busy);
-    els.btnRun.disabled = busy;
-    if (data.log && Array.isArray(data.log)) {
-      els.logBox.innerHTML = "";
-      data.log.forEach((line) => {
-        appendLog(line, line.includes("❌") ? "err" : line.includes("✅") ? "ok" : "");
-      });
-    }
-    loadHistory();
-  }
-
-  async function loadHistory() {
-    try {
-      const data = await api("/api/history?limit=8");
-      renderHistory(data);
-    } catch (e) {}
-  }
-
-  async function refreshStatus() {
-    try {
-      const data = await api("/api/status");
-      renderStatus(data);
-    } catch (e) {}
-  }
-
-  // ---------- 更新倒计时弹窗 ----------
-  const RING_LEN = 2 * Math.PI * 52;
-  const COUNTDOWN_SEC = 10;
-  let countTimer = null;
-
-  function openModal() {
-    if (!els.runModal) return;
-    els.runModal.hidden = false;
-    document.body.classList.add("modal-open");
-    const card = els.runModal.querySelector(".modal-card");
-    if (card) card.className = "modal-card";
-    els.runTitle.textContent = "正在生成并写入封面";
-    els.runSub.textContent = "请保持页面打开，稍候封面会在影视端生效…";
-    els.ringBar.style.strokeDasharray = String(RING_LEN);
-    els.ringBar.style.strokeDashoffset = String(RING_LEN);
-    els.countNum.textContent = String(COUNTDOWN_SEC);
-  }
-
-  function closeModal() {
-    if (!els.runModal) return;
-    els.runModal.hidden = true;
-    document.body.classList.remove("modal-open");
-    if (countTimer) { clearInterval(countTimer); countTimer = null; }
-  }
-
-  /** 倒计时结束后提示并刷新数据；失败时直接展示错误 */
-  function finishModal(err) {
-    if (countTimer) { clearInterval(countTimer); countTimer = null; }
-    const card = els.runModal.querySelector(".modal-card");
-    if (err) {
-      if (card) card.classList.add("fail");
-      els.countNum.textContent = "!";
-      els.runTitle.textContent = "更新失败";
-      els.runSub.textContent = String(err).slice(0, 120);
-      setTimeout(closeModal, 2600);
-      return;
-    }
-    if (card) card.classList.add("done");
-    els.ringBar.style.strokeDashoffset = "0";
-    els.countNum.textContent = "✓";
-    els.runTitle.textContent = "封面已生效";
-    els.runSub.textContent = "已写入影视媒体库，若界面未刷新可下拉/重新打开影视查看。";
-    setTimeout(() => {
-      closeModal();
-      refreshStatus();
-      loadHistory();
-    }, 1400);
-  }
-
-  function startCountdown() {
-    openModal();
-    let left = COUNTDOWN_SEC;
-    if (countTimer) clearInterval(countTimer);
-    countTimer = setInterval(() => {
-      left -= 1;
-      els.countNum.textContent = left > 0 ? String(left) : "0";
-      // 进度环：从空到满
-      els.ringBar.style.strokeDashoffset = String(RING_LEN * (1 - (COUNTDOWN_SEC - left) / COUNTDOWN_SEC));
-      if (left <= 0) finishModal();
-    }, 1000);
-  }
-
-  // 初始化
-  (async function init() {
-    renderStyleGrid();
-    try {
-      const data = await api("/api/config");
-      fillConfig(data.cfg);
-    } catch (e) {
-      showToast("配置加载失败：" + e.message, true);
-    }
-    await loadHistory();
-    await refreshStatus();
-    setInterval(refreshStatus, 5000);
-  })();
-
-  // 设置项改动自动保存
-  [els.mediaWebUrl, els.mediaUser, els.mediaPass, els.outputDir].forEach((el) => {
-    if (el) el.addEventListener("input", saveSoon);
-  });
-  [els.autoWrite, els.autoDaily, els.outputFormat, els.autoWatch, els.dailyTime, els.watchInterval].forEach((el) => {
-    if (el) el.addEventListener("change", () => { syncRowStates(); saveConfig(true); });
-  });
-
-  els.btnSave.addEventListener("click", () => saveConfig(false));
-
-  if (els.btnClearHistory) {
-    els.btnClearHistory.addEventListener("click", async () => {
-      try {
-        await api("/api/history/clear", "POST", {});
-        await loadHistory();
-        showToast("历史记录已清空");
-      } catch (e) {
-        showToast("清空失败：" + e.message, true);
-      }
+  for (const group of $$('nav,#styles,#colors,.inspector .seg')) {
+    group.addEventListener('keydown',e=>{
+      if (!['ArrowLeft','ArrowRight'].includes(e.key) || e.target.tagName!=='BUTTON') return;
+      const buttons=[...group.querySelectorAll('button')];
+      const next=buttons[(buttons.indexOf(e.target)+(e.key==='ArrowLeft'?-1:1)+buttons.length)%buttons.length];
+      e.preventDefault();next.focus({preventScroll:true});next.click();
     });
   }
-
-  els.btnTestAuth.addEventListener("click", async () => {
+  for(const id of ['zhName','enName','color','blur']) $(id).oninput=e=>set(id,id==='blur'?+e.target.value:e.target.value,320);
+  $('showEnglish').onchange=e=>set('showEnglish',e.target.checked);
+  $('reset').onclick=()=>{
+    if(scope) delete cfg.libraryOptions[scope];else {Object.assign(cfg,defaults);demo={};}
+    changed();paint();preview();
+  };
+  // 只允许一个渲染在途；快速拖动时只拿最终值，旧响应不覆盖新选择。
+  let generation=0,forceRefresh=false;
+  function preview(delay=40,force=false) {
+    generation++;forceRefresh ||= force;pending=false;
+    clearTimeout(previewTimer);$('previewError').hidden=true;$('stage').classList.add('busy');
+    $('download').disabled=true;$('stage').disabled=true;$('appliedStyle').textContent='';
+    previewTimer=setTimeout(()=>{pending=true;render();},delay);
+  }
+  async function render() {
+    if(rendering||!pending) return;
+    const ticket=generation, options=values(), format=cfg.outputFormat;
+    const refresh=forceRefresh;forceRefresh=false;rendering=true;pending=false;
+    if(scope && !options.zhName) options.zhName=label(scope);
     try {
-      els.btnTestAuth.disabled = true;
-      els.btnTestAuth.textContent = "登录中，正在扫描媒体库…";
-      const data = await api("/api/testauth", "POST", {
-        mediaUser: els.mediaUser.value.trim(),
-        mediaPass: els.mediaPass.value,
-        apiBase: els.mediaWebUrl.value.trim(),
-      });
-      if (data.libraryPaths && data.libraryPaths.length > 0) {
-        scannedDirs = data.libraryPaths;
-        await saveConfig(true);
-        showToast("已读取 " + scannedDirs.length + " 个媒体库目录");
-      } else {
-        showToast("未读取到媒体库路径（需管理员账号）", true);
+      const res=await api('preview',{root:scope,options,format,refresh});
+      const blob=await res.blob();if(ticket!==generation) return;
+      const url=URL.createObjectURL(blob);const img=new Image();img.src=url;
+      await img.decode();
+      if(ticket!==generation){URL.revokeObjectURL(url);return;}
+      if(currentUrl) URL.revokeObjectURL(currentUrl);
+      currentUrl=url;currentFormat=format;$('image').src=url;
+      $('dimensions').textContent=`${img.naturalWidth} × ${img.naturalHeight}`;
+      const actual=res.headers.get('X-Cover-Style');
+      $('appliedStyle').textContent=styles[actual] && actual!==options.style?`自适应 · ${styles[actual]}`:'';
+      $('download').disabled=false;$('stage').disabled=false;
+    } catch(e) {
+      if(ticket===generation) {$('previewError').hidden=false;$('previewError').querySelector('span').textContent=e.message;}
+    } finally {
+      rendering=false;if(ticket===generation) $('stage').classList.remove('busy');if(pending) render();
+    }
+  }
+  $('stage').onclick=()=>{if(currentUrl){$('large').querySelector('img').src=currentUrl;$('large').showModal();}};
+  $('large').onclick=()=>$('large').close();$('retry').onclick=()=>preview(0,true);
+  $('download').onclick=()=>{
+    const a=document.createElement('a');a.href=currentUrl;a.download=(values().zhName||$('zhName').placeholder)+'.'+currentFormat;a.click();
+  };
+  function schedule() {
+    $('watchIntervalMin').hidden=!$('watchEnabled').checked;
+    $('schedule').hidden=!$('enabled').checked;
+    $('time').hidden=$('period').value!=='daily';$('cron').hidden=!$('time').hidden;
+  }
+  function passPlaceholder() {
+    $('mediaPass').placeholder=passwordSaved && $('mediaWebUrl').value.trim()===cfg.mediaWebUrl?'已保存':'输入密码';
+  }
+  $('library').oninput=e=>{
+    if(!cfg) return;
+    if(e.target.id==='mediaPass') passwordChanged=true;
+    if(e.target.id==='mediaWebUrl') passPlaceholder();
+    if(e.target.id==='mediaDirs') $('found').replaceChildren();
+    changed();schedule();updateButtons();
+  };
+  $('period').onchange=schedule;
+  function account() {
+    return {mediaWebUrl:$('mediaWebUrl').value.trim()||'http://localhost:8005',mediaUser:$('mediaUser').value.trim(),
+      ...(passwordChanged?{mediaPass:$('mediaPass').value}:{})};
+  }
+  async function working(btn,title,fn) {
+    const prev=btn.textContent;btn.disabled=true;btn.textContent=title;
+    try {await fn();} catch(e) {notify(e.message);} finally {btn.disabled=false;btn.textContent=prev;}
+  }
+  async function scan() {
+    const roots=dirs();if(!roots.length) throw new Error('请先添加目录');
+    const {libraries}=await api('scan',{mediaDirs:roots});$('found').replaceChildren();
+    for(const root of roots) {
+      const lib=libraries.find(l=>l.path===root);const b=document.createElement('button');
+      b.textContent=label(root);const span=document.createElement('span');
+      span.textContent=lib?`${lib.itemCount} 项 · ${lib.posterCount} 张海报`:'未找到影片';
+      b.append(span);b.disabled=!lib;b.onclick=()=>{scope=root;page('studio');};$('found').append(b);
+    }
+  }
+  $('scan').onclick=()=>working($('scan'),'扫描中',scan);
+  $('discover').onclick=()=>working($('discover'),'读取中',async()=>{
+    const auth=account();const r=await api('testauth',{...auth,apiBase:auth.mediaWebUrl});
+    if(!r.libraryPaths.length) throw new Error('未读取到媒体库路径');
+    $('mediaDirs').value=[...new Set([...dirs(),...r.libraryPaths])].join('\n');
+    Object.assign(cfg.mediaNames,r.mediaNames);changed();syncScope();await scan();
+  });
+  async function save(silent=false) {
+    if(!cfg||saving) return false;
+    const stamp=revision;
+    saving=true;$('save').disabled=true;updateButtons();
+    try {
+      const [h,m]=$('time').value.split(':');
+      const patch={...account(),mediaDirs:dirs(),previewTitles:demo,mediaNames:cfg.mediaNames,libraryOptions:cfg.libraryOptions,
+        ...Object.fromEntries(Object.keys(defaults).map(k=>[k,cfg[k]])),outputFormat:cfg.outputFormat,outputDir:$('outputDir').value.trim(),
+        watchEnabled:$('watchEnabled').checked,watchIntervalMin:Number($('watchIntervalMin').value),
+        enabled:$('enabled').checked,cron:$('period').value==='daily'?`${+m} ${+h} * * *`:$('cron').value.trim(),autoWrite:$('autoWrite').checked};
+      if(!patch.cron) throw new Error('请填写定时时间');
+      await api('config',patch);
+      if(passwordChanged) passwordSaved=!!patch.mediaPass;
+      else if(cfg.mediaWebUrl!==patch.mediaWebUrl) passwordSaved=false;
+      cfg.mediaWebUrl=patch.mediaWebUrl;
+      if(stamp!==revision) {notify('还有未保存的更改');return false;}
+      passwordChanged=false;$('mediaPass').value='';passPlaceholder();dirty=false;
+      $('save').classList.remove('dirty');syncScope();
+      if(!silent) notify('已保存');return true;
+    } catch(e) {notify(e.message);return false;}
+    finally {saving=false;$('save').disabled=!dirty;updateButtons();}
+  }
+  $('save').onclick=()=>save();
+  $('applySettings').onclick=async()=>{if(await save()){scope=dirs()[0]||'';page('studio');}};
+  let previousSelection=null, pendingSelection=new Set(), failed=[], failedDesign, statusTimer, statusVersion=0;
+  function updateButtons() {
+    const write=$('autoWrite').checked, verb=write?'应用':'生成', n=dirs().length;
+    $('run').textContent=busy?'生成中…':!n?'添加媒体库':n>1?`批量${verb}`:verb+'封面';
+    $('runAll').textContent=busy?'生成中…':'全部'+verb;
+    for(const id of ['run','runAll','pickJobs','retryFailed','applySettings']) $(id).disabled=busy||saving||!cfg;
+  }
+  function effectiveStyle(root) {
+    return cfg.libraryOptions[root]?.style || cfg.style;
+  }
+  function selectionCount() {
+    const n=pendingSelection.size, total=dirs().length;
+    $('pickCount').textContent=`已选 ${n} / ${total}`;
+    $('pickAll').textContent=n===total?'取消全选':'全选';
+    $('generate').disabled=!n;
+    const action=$('autoWrite').checked?'应用':'生成';
+    $('generate').textContent=n===total?`全部${action}`:`${action} ${n} 个库`;
+  }
+  function styleThumb(style) {
+    const img=new Image();img.alt='';img.src=`images/styles/${Object.hasOwn(styles,style)?style:'cards'}.png`;
+    return img;
+  }
+  function drawChoices() {
+    const list=$('choices'), roots=dirs(), names=roots.map(label);
+    const query=$('filter').value.trim().toLowerCase();
+    const uniform=$('styleMode').value==='shared'?values().style:null;
+    list.replaceChildren();
+    for(const root of roots) {
+      const name=label(root);
+      if(query && !`${name} ${root}`.toLowerCase().includes(query)) continue;
+      const row=document.createElement('label'), check=document.createElement('input');
+      const text=document.createElement('span'), tag=document.createElement('small');
+      const style=uniform||effectiveStyle(root);
+      check.type='checkbox';check.checked=pendingSelection.has(root);check.value=root;
+      check.onchange=()=>{
+        if(check.checked) pendingSelection.add(root);else pendingSelection.delete(root);
+        selectionCount();
+      };
+      text.textContent=name;row.title=root;
+      if(names.indexOf(name)!==names.lastIndexOf(name)) {
+        const path=document.createElement('small');path.textContent=root;text.append(path);
       }
-    } catch (e) {
-      showToast("连接失败：" + e.message, true);
-    } finally {
-      els.btnTestAuth.disabled = false;
-      els.btnTestAuth.textContent = "登录并自动扫描媒体库";
+      tag.textContent=styles[style]||styles.cards;
+      row.append(styleThumb(style),text,tag,check);list.append(row);
     }
-  });
-
-  els.btnRun.addEventListener("click", async () => {
+    if(!list.children.length) list.textContent='没有匹配的媒体库';
+    selectionCount();
+  }
+  function pick() {
+    const roots=dirs();
+    if(roots.length<2) return run(roots);
+    // 预览切换不修改已经确认的批量范围；目录被删除时从选择中剔除。
+    const prior=previousSelection?.filter(d=>roots.includes(d));
+    pendingSelection=new Set(prior?.length?prior:scope?[scope]:roots);
+    $('styleMode').value='individual';
+    $('styleMode').options[1].textContent=`统一 · ${styles[values().style]}`;
+    $('filter').hidden=roots.length<7;$('filter').value='';
+    drawChoices();$('batch').showModal();$('choices').scrollTop=0;
+  }
+  $('filter').oninput=drawChoices;$('styleMode').onchange=drawChoices;
+  $('pickAll').onclick=()=>{
+    const roots=dirs();pendingSelection=new Set(pendingSelection.size===roots.length?[]:roots);
+    $('filter').value='';drawChoices();
+  };
+  $('back').onclick=()=>$('batch').close();
+  $('generate').onclick=()=>{
+    const selection=dirs().filter(d=>pendingSelection.has(d));if(!selection.length) return;
+    const draft=values();
+    const design=$('styleMode').value==='shared'?Object.fromEntries(Object.keys(defaults).map(k=>[k,draft[k]])):undefined;
+    $('batch').close();run(selection,design,true);
+  };
+  async function run(roots,design,remember=false) {
+    if(!dirs().length){page('library');$('mediaDirs').focus();return;}
+    if(!roots.length || busy || saving) return;
+    const autoWrite=$('autoWrite').checked;
+    if(autoWrite) {
+      const list=roots.map(label);
+      $('confirm').querySelector('p').textContent=`将替换 ${roots.length} 个媒体库的封面：${list.slice(0,5).join('、')}${list.length>5?'…':''}。`;
+      $('confirm').returnValue='';$('confirm').showModal();
+      const confirmed=await new Promise(resolve=>$('confirm').onclose=()=>resolve($('confirm').returnValue==='yes'));
+      if(!confirmed) return;
+    }
+    if(dirty && !await save(true)) return;
+    busy=true;updateButtons();
     try {
-      els.btnRun.disabled = true;
-      // 先保存当前选择（含刚切换的风格/格式），确保本次更新用最新设置
-      await api("/api/config", "POST", collectConfig());
-      await api("/api/run", "POST", {});
-      showToast("已开始生成封面…");
-      startCountdown();          // 10 秒倒计时，确保封面在影视端生效
-      setTimeout(refreshStatus, 1200);
-    } catch (e) {
-      showToast("触发失败：" + e.message, true);
-      if (!els.runModal.hidden) finishModal(e.message);
-      els.btnRun.disabled = false;
-    } finally {
-      setTimeout(() => { els.btnRun.disabled = false; }, 1200);
+      // 即使全选也发送明确的目录集合，避免其他客户端刚新增的库被意外覆盖。
+      await api('run',{roots,design,autoWrite});
+      if(remember) previousSelection=[...roots];
+      page('jobs');
+    } catch(e) {notify(e.message);busy=false;updateButtons();}
+  }
+  $('accept').onclick=()=>$('confirm').close('yes');$('cancel').onclick=()=>$('confirm').close();
+  $('run').onclick=pick;$('pickJobs').onclick=pick;$('runAll').onclick=()=>run(dirs());
+  $('retryFailed').onclick=()=>run(failed,failedDesign);
+  const statusLabels={waiting:'等待中',rendering:'生成中',generated:'已生成',applying:'应用中',applied:'已应用',failed:'失败'};
+  function drawResults(result,running) {
+    const entries=result?.entries||[],list=$('results');
+    const done=entries.filter(item=>['generated','applied','failed'].includes(item.status)).length;
+    $('status').textContent=running?`生成中 · ${done} / ${entries.length}`:result?'上次任务':'空闲';
+    $('status').classList.toggle('busy',running);
+    $('libraries').textContent=entries.length||result?.libraries||'—';
+    $('banners').textContent=result?.banners??'—';$('updates').textContent=result?.updates??'—';
+    $('errors').textContent=result?.errors.length??'—';
+    failed=entries.filter(item=>item.status==='failed' && dirs().includes(item.root)).map(item=>item.root);
+    failedDesign=result?.design?.style?result.design:undefined;
+    $('retryFailed').hidden=running||!failed.length;
+    list.hidden=!entries.length;
+    const key=JSON.stringify(entries);if(list.dataset.state===key) return;
+    list.dataset.state=key;list.replaceChildren();
+    for(const item of entries) {
+      const row=document.createElement('div'),name=document.createElement('span');
+      const style=document.createElement('small'),status=document.createElement('b');
+      row.title=item.root;row.dataset.status=item.status;name.textContent=item.name;
+      if(item.error || entries.some(other=>other!==item && other.name===item.name)) {
+        const info=document.createElement('small');info.textContent=item.error||item.root;name.append(info);
+      }
+      style.textContent=styles[item.style]||'';status.textContent=statusLabels[item.status];
+      const thumb=styleThumb(item.style);
+      if(item.thumb) {
+        thumb.src=base+'thumb/'+item.thumb;
+        thumb.alt=item.name+' · 本次生成';
+      }
+      row.append(thumb,name,style,status);list.append(row);
     }
-  });
+  }
+  const triggers={manual:'手动',watch:'入库',scheduled:'定时','first-run':'启动'};
+  let historyVersion=0;
+  async function showHistory() {
+    if (!$('history').open) return;
+    const ticket=++historyVersion;
+    try {
+      const {items}=await api('history?limit=50');
+      if(ticket!==historyVersion) return;
+      const list=$('historyItems');list.replaceChildren();
+      $('clearHistory').hidden=!items.length;
+      if(!items.length) list.textContent='暂无记录';
+      for(const entry of items) {
+        const row=document.createElement('div');
+        const time=new Date(entry.at).toLocaleString('zh-CN',{hour12:false});
+        for(const text of [`${time} · ${triggers[entry.trigger]||'手动'}`,`生成 ${entry.banners} · 已应用 ${entry.updates} · 失败 ${entry.errorCount} · ${(entry.durationMs/1000).toFixed(1)} 秒`]) {
+          const span=document.createElement('span');span.textContent=text;row.append(span);
+        }
+        if(entry.errorCount) row.title=(entry.errorSample||[]).join('\n');
+        list.append(row);
+      }
+    } catch(e) {notify(e.message);}
+  }
+  $('history').ontoggle=showHistory;
+  $('clearHistory').onclick=async()=>{
+    if(!window.confirm('清空全部历史记录？')) return;
+    try {await api('history/clear',{});await showHistory();} catch(e) {notify(e.message);}
+  };
+  let historyLastRun;
+  async function refresh() {
+    clearTimeout(statusTimer);
+    const ticket=++statusVersion;
+    try {
+      const st=await api('status');if(ticket!==statusVersion) return;
+      if(st.lastRun!==historyLastRun) {historyLastRun=st.lastRun;showHistory();}
+      busy=st.running;updateButtons();drawResults(st.currentResult||st.lastResult,busy);
+      $('lastRun').textContent=!busy && st.lastRun?new Date(st.lastRun).toLocaleString('zh-CN'):'';
+      const log=st.log.join('\n');if(log!==$('log').textContent){$('log').textContent=log;$('log').scrollTop=$('log').scrollHeight;}
+    } catch { $('status').textContent='连接中断'; }
+    finally {if(ticket===statusVersion) statusTimer=setTimeout(refresh,busy?850:5000);}
+  }
+  async function init() {
+    const data=await api('config');cfg={...defaults,...data.cfg};passwordSaved=data.hasPassword;demo=cfg.previewTitles||{};
+    if(!Object.hasOwn(styles,cfg.style)) cfg.style=['minimal','wide','gradient','fullscreen','glass'].includes(cfg.style)?'backdrop':'cards';
+    for(const key of ['mediaWebUrl','mediaUser','outputDir','cron']) $(key).value=cfg[key]||'';
+    const interval=String(cfg.watchIntervalMin || 3);
+    if (![...$('watchIntervalMin').options].some(o=>o.value===interval)) $('watchIntervalMin').add(new Option(`每 ${interval} 分钟`,interval));
+    $('watchIntervalMin').value=interval;
+    for(const key of ['autoWrite','enabled','watchEnabled']) $(key).checked=!!cfg[key];
+    $('mediaDirs').value=cfg.mediaDirs.join('\n');passPlaceholder();
+    const daily=/^(\d+) (\d+) \* \* \*$/.exec(cfg.cron);
+    $('period').value=daily?'daily':'cron';if(daily)$('time').value=`${daily[2].padStart(2,'0')}:${daily[1].padStart(2,'0')}`;
+    schedule();scope=dirs()[0]||'';syncScope();paint();preview(0);refresh();
+  }
+  init().catch(e=>{notify(e.message);$('studio').inert=true;$('previewError').hidden=false;$('previewError').querySelector('span').textContent=e.message;$('retry').hidden=true;});
 })();

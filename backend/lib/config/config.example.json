@@ -1,22 +1,26 @@
 {
-  "enabled": true,
+  "enabled": false,
+  "watchEnabled": false,
+  "watchIntervalMin": 3,
+  "watchCooldownMin": 10,
+  "autoWrite": false,
+  "libraryOptions": {},
+  "mediaNames": {},
+  "mediaWebUrl": "http://localhost:8005",
   "cron": "0 1 * * *",
   "mediaDirs": [],
   "metaDir": "",
   "outputDir": "",
   "outputFormat": "png",
-  "style": "cards",
+  "style": "petals",
+  "background": "blur",
   "titleConfig": {},
-  "watchEnabled": false,
-  "watchIntervalMin": 3,
-  "watchCooldownMin": 10,
   "fonts": {
-    "zh": "chaohei.ttf",
-    "en": "chaohei.ttf"
+    "zh": "NotoSansSC-Bold.otf",
+    "en": "NotoSansSC-Bold.otf"
   },
   "mediaUser": "",
   "mediaPass": "",
   "apiBase": "http://localhost:8096",
-  "updateNow": false,
-  "autoWrite": true
+  "updateNow": false
 }

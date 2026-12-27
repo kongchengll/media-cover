@@ -1,165 +1,146 @@
-/**
- * 端到端测试 - 影视封面套件（封面生成 + 输出落盘）
- *
- * 场景：
- * 1. 准备测试素材（test-data 不存在时用合成海报自动生成）
- * 2. 启动后端服务（本地模式 PORT=5170）
- * 3. 保存配置：媒体库指向 test-data/电影 + test-data/电视剧（不配影视账号，跳过界面更新）
- * 4. 扫描预览：应识别出 2 个媒体库
- * 5. 触发全量更新：生成 2 张封面（1920x1080）并输出到输出目录
- * 6. 断言：2 张封面 PNG 已落盘
- * 7. 退出并清理
- *
- * 说明：写入影视（直写 sqlite / Playwright 界面）需连真实飞牛影视，不在本地测试范围。
- */
-const fs = require("fs");
-const path = require("path");
-const { spawn } = require("child_process");
-const { createRequire } = require("module");
-
-const MAIN_PORT = 5170;
-const BASE = path.join(__dirname, "..");
-const TEST_DATA = path.join(BASE, "test-data");
-const OUT_DIR = path.join(BASE, "backend", "data", "covers");
-const API_ROOT = "/app/media-cover/api";
-const backendRequire = createRequire(path.join(BASE, "backend", "package.json"));
-const sharp = backendRequire("sharp");
-
-let serverProc = null;
-
-/** test-data 缺失时生成合成海报素材（渐变底 + 片名） */
-async function ensureTestData() {
-  const libs = [
-    { name: "电影", titles: ["星海之外", "长夜将尽"], colors: ["#1f3b73", "#5a1f2b"] },
-    { name: "电视剧", titles: ["雾港", "回声"], colors: ["#1d4038", "#0f3f4a"] },
-  ];
-  let generated = 0;
-  for (const lib of libs) {
-    for (let i = 0; i < lib.titles.length; i++) {
-      const title = lib.titles[i];
-      const dir = path.join(TEST_DATA, lib.name, title);
-      fs.mkdirSync(dir, { recursive: true });
-      const mkv = path.join(dir, `${title}.mkv`);
-      if (!fs.existsSync(mkv)) fs.writeFileSync(mkv, "");
-      const poster = path.join(dir, "poster.png");
-      if (fs.existsSync(poster)) continue;
-      const c1 = lib.colors[i % lib.colors.length];
-      const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="600" height="900">
-        <defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
-          <stop offset="0" stop-color="${c1}"/><stop offset="1" stop-color="#111827"/>
-        </linearGradient></defs>
-        <rect width="600" height="900" fill="url(#g)"/>
-        <text x="300" y="470" font-size="64" fill="#ffffff" font-family="sans-serif" text-anchor="middle">${title}</text>
-      </svg>`;
-      fs.writeFileSync(poster, await sharp(Buffer.from(svg)).png().toBuffer());
-      generated++;
-    }
+// 隔离测试：独立配置、端口、素材与输出。绝不复用或删除项目中的已有封面。
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const {spawn,execFileSync} = require('node:child_process');
+const {once} = require('node:events');
+const gen = require('../backend/lib/covergen');
+const sharp = require('../backend/node_modules/sharp');
+const writer = require('../backend/lib/writer');
+const scanner = require('../backend/lib/scanner');
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(),'cover-test-'));
+const files = (...parts)=>path.join(tmp,...parts);
+const samples = name=>path.resolve(__dirname,'../backend/samples',name+'.jpg');
+const delay = ms=>new Promise(r=>setTimeout(r,ms));
+function fixtures() {
+  const roots=['欧美科幻电影合集','电视剧','空白'].map(name=>files(name));
+  roots.forEach(d=>fs.mkdirSync(d));
+  for(let i=0;i<12;i++) {
+    fs.writeFileSync(path.join(roots[0],i+'.mp4'),'');
+    fs.copyFileSync(samples(i),path.join(roots[0],i+'-poster.jpg'));
   }
-  if (generated) console.log(`   已生成合成测试素材: ${TEST_DATA} (${generated} 张海报)`);
-}
-
-function startServer() {
-  const child = spawn(process.execPath, [path.join(BASE, "backend", "server.js")], {
-    env: { ...process.env, PORT: String(MAIN_PORT), GATEWAY_PREFIX: "/app/media-cover" },
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  child.stdout.on("data", (d) => process.stdout.write(`[server] ${d}`));
-  child.stderr.on("data", (d) => process.stdout.write(`[server-err] ${d}`));
-  return child;
-}
-
-async function api(method, urlPath, body) {
-  const res = await fetch(`http://localhost:${MAIN_PORT}${API_ROOT}${urlPath}`, {
-    method,
-    headers: body ? { "Content-Type": "application/json" } : {},
-    body: body ? JSON.stringify(body) : undefined,
-  });
-  const data = await res.json();
-  if (!data.ok) throw new Error(JSON.stringify(data));
-  return data.data;
-}
-
-function sleep(ms) {
-  return new Promise((r) => setTimeout(r, ms));
-}
-
-async function waitStatus(predicate, timeoutMs = 40000) {
-  const start = Date.now();
-  while (Date.now() - start < timeoutMs) {
-    const st = await api("GET", "/status");
-    if (predicate(st)) return st;
-    await sleep(800);
+  fs.copyFileSync(samples('backdrop'),path.join(roots[0],'0-fanart.jpg'));
+  for (const i of [1,2]) fs.copyFileSync(samples('scene-'+i),path.join(roots[0],i+'-backdrop.jpg'));
+  for(let i=0;i<3;i++) {
+    const d=path.join(roots[1],String(i));fs.mkdirSync(d);
+    fs.writeFileSync(path.join(d,'s01e01.mkv'),'');
+    fs.copyFileSync(samples(0),path.join(d,'folder.jpg'));
   }
-  throw new Error("等待状态超时");
+  fs.writeFileSync(path.join(roots[2],'sample.mp4'),'');
+  return roots;
 }
-
-async function main() {
-  // 清理旧产物
-  if (fs.existsSync(OUT_DIR)) fs.rmSync(OUT_DIR, { recursive: true, force: true });
-
-  // 0. 准备素材（仓库不附带测试图片，缺失时自动合成）
-  console.log("\n== 0. 准备测试素材 ==");
-  await ensureTestData();
-
-  serverProc = startServer();
-  await sleep(1500);
-
+async function images(roots) {
+  assert.equal(gen.normalizeStyle('film'),'filmstrip');
+  assert.equal(gen.normalizeStyle('split'),'diagonal');
+  const lib=scanner.scanLibrary(roots[0]);
+  assert.equal(lib.items.length,12);assert.ok(lib.items.find(x=>x.backdropPath));
+  for(const style of gen.STYLES) {
+    const enc=await gen.renderCover(lib,{style,enName:'SCIENCE FICTION',color:'#205872'},'png');
+    const meta=await sharp(enc.buffer).metadata();
+    assert.deepEqual([meta.width,meta.height,meta.format,enc.style],[1920,1080,'png',style]);
+  }
+  const single=scanner.scanLibrary(roots[1]);
+  const jpg=await gen.renderCover(single,{style:'grid',font:'serif',background:'solid'},'jpg');
+  assert.equal(jpg.style,'cards');assert.equal((await sharp(jpg.buffer).metadata()).format,'jpeg');
+  const empty=await gen.renderCover(scanner.scanLibrary(roots[2]),{style:'mosaic'});
+  assert.equal(empty.style,'center');
+  const gif=await gen.renderCover(lib,{style:'cards'},'gif');
+  const m=await sharp(gif.buffer).metadata();assert.deepEqual([m.width,m.height,m.pages],[960,540,24]);
+  console.log(`PASS ${gen.STYLES.length} 模板、长标题、横图、重复/空素材、PNG/JPG/24帧 GIF`);
+  return {gif,jpg};
+}
+async function database({gif,jpg}) {
+  const python=process.env.TEST_PYTHON||writer.findPython();
+  const dbPath=files('test.db'), imgRoot=files('img');
+  const run=s=>execFileSync(python,['-c','import sqlite3,sys\nc=sqlite3.connect(sys.argv[1])\n'+s+'\nc.commit()\nc.close()',dbPath],{encoding:'utf8'});
+  run(`c.execute('CREATE TABLE item(guid TEXT, title TEXT, type TEXT, path TEXT, posters TEXT, poster_width INTEGER, poster_height INTEGER)')
+c.execute("INSERT INTO item VALUES('12345678','Movies','MediaDB','path','/original.png',0,0)")`);
+  const opts={python,dbPath,imgRoot,guid:'12345678'};
+  const old=await writer.writeMediaDbPoster({...opts,cover:gif.buffer,ext:'gif'});
+  assert.equal(run(`print(c.execute('SELECT poster_width,poster_height FROM item').fetchone())`).trim(),'(960, 540)');
+  run(`c.execute("CREATE TRIGGER reject_update BEFORE UPDATE ON item BEGIN SELECT RAISE(ABORT,'denied'); END")`);
+  await assert.rejects(writer.writeMediaDbPoster({...opts,cover:jpg.buffer,ext:'jpg'}),/数据库更新失败/);
+  assert(fs.existsSync(old.absPath));assert.equal(writer.listMediaDbs(dbPath,python)[0].posters,old.relPath);
+  run(`c.execute('DROP TRIGGER reject_update')`);
+  const fresh=await writer.writeMediaDbPoster({...opts,cover:jpg.buffer,ext:'jpg'});
+  assert(fs.existsSync(fresh.absPath));assert(!fs.existsSync(old.absPath));
+  console.log('PASS 临时 SQLite 提交、失败回滚、旧图保留和尺寸校验');
+}
+async function service(roots) {
+  const server=spawn(process.execPath,[path.resolve(__dirname,'../backend/server.js')],{
+    env:{...process.env,PORT:'0',GATEWAY_PREFIX:'/app/media-cover',TRIM_APPDEST:'',SOCKET_PATH:'',TRIM_MEDIA_DATA:tmp,TRIM_PKGETC:tmp,TRIM_PKGVAR:tmp},stdio:['ignore','pipe','inherit']});
   try {
-    // 1. 保存配置（不配影视账号，仅测试封面生成）
-    console.log("\n== 1. 保存配置 ==");
-    await api("POST", "/config", {
-      mediaDirs: [path.join(TEST_DATA, "电影"), path.join(TEST_DATA, "电视剧")],
-      mediaUser: "",
-      mediaPass: "",
-      outputDir: OUT_DIR,
-      style: "cards",
-      cron: "0 1 * * *",
-      enabled: false,
-      titleConfig: { "电影": ["电影", "MOVIE"], "电视剧": ["电视剧", "TV"] },
-    });
-    console.log("✅ 配置已保存");
-
-    // 2. 扫描预览
-    console.log("\n== 2. 扫描预览 ==");
-    const scan = await api("POST", "/scan", {});
-    console.log("   识别媒体库:", scan.libraries.map((l) => l.name).join(" | "));
-    if (scan.libraries.length !== 2) throw new Error("应识别 2 个媒体库");
-    console.log("✅ 扫描识别正确");
-
-    // 3. 触发更新
-    console.log("\n== 3. 触发全量更新（封面生成） ==");
-    await api("POST", "/run", {});
-    const st = await waitStatus((s) => s.lastResult && s.lastResult.finished);
-    const r = st.lastResult;
-    console.log(`   封面: ${r.banners} / 错误: ${r.errors.length}`);
-    if (r.banners < 2) throw new Error("封面生成数不足: " + r.banners);
-    if (r.errors.some((e) => e.includes("生成失败"))) {
-      throw new Error("封面生成错误: " + r.errors.join(" | "));
+    const [chunk]=await once(server.stdout,'data',{signal:AbortSignal.timeout(6000)});
+    const url=chunk.toString().match(/http:\/\/127\.0\.0\.1:\d+\/app\/media-cover\//)[0]+'api/';
+    const request=(endpoint,data)=>fetch(url+endpoint,data?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)}:{});
+    const api=async(endpoint,data)=>{const j=await (await request(endpoint,data)).json();assert.ok(j.ok,j.error);return j.data;};
+    const settings={style:'cards',zhName:'影片精选',color:'#283965',font:'serif'};
+    await api('config',{autoWrite:false,mediaDirs:roots,mediaPass:'mock-only',libraryOptions:{[roots[0]]:settings},outputFormat:'jpg'});
+    const cfg=await api('config');assert(!('mediaPass' in cfg.cfg));assert(cfg.hasPassword);
+    const scan=await api('scan',{});assert.equal(scan.libraries.length,3);
+    const preview=await request('preview',{root:roots[0],options:settings,format:'jpg'});
+    assert.equal(preview.status,200);assert(!fs.existsSync(files('covers')));
+    await api('run',{root:roots[0]});
+    for(let i=0;i<100;i++){if(!(await api('status')).running)break;await delay(200);}
+    const result=(await api('status')).lastResult;
+    assert.deepEqual([result.libraries,result.banners,result.updates,result.errors],[1,1,0,[]]);
+    const saved=fs.readFileSync(files('covers',path.basename(roots[0])+'.jpg'));
+    assert(saved.equals(Buffer.from(await preview.arrayBuffer())));
+    console.log('PASS 脱敏、扫描、预览不落盘、单库生成、关闭写入、预览与输出一致');
+    const waitDone=async()=>{
+      for(let i=0;i<180;i++) {
+        const status=await api('status');
+        if(!status.running) return status.lastResult;
+        await delay(150);
+      }
+      throw new Error('批量生成超时');
+    };
+    for (const invalid of [{roots:[]},{roots:[roots[1],files('unknown')]},{roots:null},{roots:[],all:true},{all:false},{roots:[roots[0]],autoWrite:true}]) {
+      assert.equal((await (await request('run',invalid)).json()).ok,false);
     }
-    // 跳过界面更新的错误是预期的（未配账号）
-    const uiErrors = r.errors.filter((e) => !e.includes("未配置影视账号"));
-    if (uiErrors.length > 0) {
-      throw new Error("非预期错误: " + uiErrors.join(" | "));
+    const pair=await api('run',{roots:[roots[0],roots[1],roots[0]],design:{style:'diagonal',zhName:'拒绝覆盖'}});
+    assert.equal(pair.count,2);
+    const selected=await waitDone();
+    assert.deepEqual(selected.entries.map(e=>e.root),roots.slice(0,2));
+    assert(selected.entries.every(e=>e.style==='diagonal' && e.status==='generated'));
+    for (const item of selected.entries) {
+      const thumb=await request('thumb/'+item.thumb);
+      assert.equal(thumb.status,200);
+      const expected=await sharp(item.output).resize(288,162).jpeg({quality:82}).toBuffer();
+      assert(expected.equals(Buffer.from(await thumb.arrayBuffer())));
     }
-    console.log("✅ 封面生成成功");
-
-    // 4. 验证产物落盘
-    console.log("\n== 4. 验证产物文件 ==");
-    for (const name of ["电影.png", "电视剧.png"]) {
-      const p = path.join(OUT_DIR, name);
-      if (!fs.existsSync(p)) throw new Error("封面缺失: " + p);
-      const kb = (fs.statSync(p).size / 1024).toFixed(0);
-      console.log(`   ✅ 媒体库封面 ${name} (${kb}KB)`);
-    }
-
-    console.log("\n🎉 端到端测试 v3 全部通过！");
-  } catch (e) {
-    console.error("\n❌ 测试失败:", e.message);
-    process.exitCode = 1;
-  } finally {
-    if (serverProc) serverProc.kill();
-    setTimeout(() => process.exit(process.exitCode || 0), 300);
-  }
+    assert(!fs.existsSync(files('covers','空白.jpg')));
+    assert.equal((await api('config')).cfg.libraryOptions[roots[0]].style,'cards');
+    const full=await api('run',{all:true});assert.equal(full.count,3);
+    const all=await waitDone();
+    assert.deepEqual(all.entries.map(e=>e.root),roots);
+    assert.equal(all.banners,3);assert.equal(all.entries[0].style,'cards');
+    assert(saved.equals(fs.readFileSync(all.entries[0].output)));
+    const missing=files('不存在');
+    await api('config',{mediaDirs:[missing,...roots]});
+    await api('run',{roots:[missing,roots[1]]});
+    const partial=await waitDone();
+    assert.deepEqual(partial.entries.map(e=>e.status),['failed','generated']);
+    const history=await api('history');assert.equal(history.total,4);
+    assert.equal(history.items[0].errorCount,1);
+    await api('history/clear',{});assert.equal((await api('history')).total,0);
+    await api('config',{watchEnabled:true,watchIntervalMin:5,enabled:true});
+    assert.equal((await api('status')).watcher.intervalSec,300);
+    await api('config',{watchEnabled:false,enabled:false});
+    assert.equal((await api('status')).watcher.running,false);
+    console.log('PASS 旧样式兼容、历史记录、监听和定时开关');
+    console.log('PASS 批量范围、去重、非法范围拦截、统一样式不改原配置、全部生成与失败隔离');
+  } finally {server.kill();}
 }
-
-main();
+(async()=>{
+  const roots=fixtures();
+  try {
+    const covers=await images(roots);await database(covers);await service(roots);
+  } finally {
+    const resolved=fs.realpathSync(tmp);
+    if(path.dirname(resolved)===fs.realpathSync(os.tmpdir()) && path.basename(resolved)===path.basename(tmp) && /^cover-test-\w{6}$/.test(path.basename(tmp))) {
+      fs.rmSync(resolved,{recursive:true,force:true});
+    }
+  }
+})().catch(err=>{console.error(err);process.exitCode=1;});

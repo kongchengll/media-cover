@@ -14,7 +14,7 @@ mkdir -p "$TRIM_PKGVAR"
 cd "$TRIM_APPDEST/server" || exit 0
 if [ -d "node_modules/playwright" ]; then
   # 安装 chromium 浏览器（--with-deps 会补系统依赖）；失败不影响安装，界面可正常使用直写路径
-  npx playwright install chromium --with-deps >> "$TRIM_PKGVAR/install.log" 2>&1 || \
-    npx playwright install chromium >> "$TRIM_PKGVAR/install.log" 2>&1 || true
+  node node_modules/playwright/cli.js install chromium --with-deps >> "$TRIM_PKGVAR/install.log" 2>&1 || \
+    node node_modules/playwright/cli.js install chromium >> "$TRIM_PKGVAR/install.log" 2>&1 || true
 fi
 exit 0

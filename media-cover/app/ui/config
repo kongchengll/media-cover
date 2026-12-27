@@ -8,7 +8,8 @@
       "gatewayPrefix": "/app/media-cover",
       "gatewaySocket": "app.sock",
       "url": "/app/media-cover",
-      "allUsers": true
+      "allUsers": false,
+      "control": { "accessPerm": "readonly" }
     }
   }
 }

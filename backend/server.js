@@ -2,7 +2,7 @@
  * 影视封面套件 - 主服务
  *
  * 能力：
- * 1. 媒体库封面大图生成（四种风格，1920x1080）
+ * 1. 媒体库封面大图生成（十二种风格，1920x1080）
  * 2. 自动写入飞牛影视：封面图写入 trim.media/img + 更新 item.posters 字段（媒体库墙立即生效）
  * 3. 定时全量更新（node-cron，默认每天凌晨 1 点）+ 手动一键触发
  *
@@ -15,16 +15,17 @@ const express = require("express");
 const http = require("http");
 const fs = require("fs");
 const path = require("path");
-const os = require("os");
+const crypto = require("crypto");
 const cron = require("node-cron");
+const watcher = require("./lib/watcher");
+const history = require("./lib/history");
 
 const configMod = require("./lib/config");
 const scanner = require("./lib/scanner");
 const covergen = require("./lib/covergen");
+const sharp = require("sharp");
 const writer = require("./lib/writer");
 const uiUpdater = require("./lib/uiupdater");
-const history = require("./lib/history");
-const watcher = require("./lib/watcher");
 
 const app = express();
 app.use(express.json({ limit: "5mb" }));
@@ -38,8 +39,11 @@ let state = {
   lastRun: null,
   lastResult: null,
   log: [],
-};// 记录每个媒体库上次更新后的封面路径（用于验证封面是否真正变化）
-const lastCoverSrcs = {};
+};
+// 记录每个媒体库上次更新后的封面路径（用于验证封面是否真正变化）
+const lastCoverSrcs = new Map();
+// 仅缓存最近一轮的小图；客户端不能用任意文件路径读取 NAS。
+const thumbnails = new Map();
 
 function log(msg) {
   const line = `[${new Date().toLocaleString("zh-CN", { hour12: false })}] ${msg}`;
@@ -49,9 +53,7 @@ function log(msg) {
 }
 
 // ============ 静态资源 ============
-// 构建后前端在 server/public；本地未构建时直接回退到仓库的 frontend/ 源码
-const builtPublic = path.join(__dirname, "public");
-const publicDir = fs.existsSync(builtPublic) ? builtPublic : path.join(__dirname, "..", "frontend");
+const publicDir = path.join(__dirname, "public");
 app.use(`${GATEWAY_PREFIX}/`, express.static(publicDir));
 app.use("/", express.static(publicDir));
 
@@ -62,7 +64,7 @@ function api(handler) {
       const data = await handler(req, res);
       res.json({ ok: true, data });
     } catch (e) {
-      log(`❌ API 错误 ${req.method} ${req.path}: ${e.message}`);
+      log(` API 错误 ${req.method} ${req.path}: ${e.message}`);
       res.status(500).json({ ok: false, error: e.message });
     }
   };
@@ -71,154 +73,155 @@ function api(handler) {
 function getGatewayUser(req) {
   return {
     uid: req.headers["x-trim-userid"],
-    isAdmin: req.headers["x-trim-isadmin"] === "true",
+    isAdmin: ["true","1"].includes(req.headers["x-trim-isadmin"]),
     username: req.headers["x-trim-username"],
   };
 }
 
-// ============ 封面生成主流程 ============
-async function runUpdate(trigger = "manual") {
-  if (state.running) return { ok: true, data: { skipped: "已有任务在运行中" } };
-  const cfg = configMod.loadConfig();
-  state.running = true;
-  const result = {
-    trigger,
-    started: new Date().toISOString(),
-    libraries: 0,
-    banners: 0,
-    updates: 0,
-    errors: [],
-    details: [],
-  };
-  try {
-    log(`🚀 开始全量更新（触发方式: ${trigger}）`);
-    const mediaDirs = (cfg.mediaDirs || []).filter(Boolean);
-    if (mediaDirs.length === 0) {
-      result.errors.push("未配置媒体库目录");
-      log("⚠️ 未配置媒体库目录，跳过扫描");
-    }
-    // 预加载影视媒体库列表（guid/title/path），用于 writer 直写匹配
-    let mediaDbs = null;
-    try {
-      mediaDbs = await writer.listMediaDbs();
-      log(`📋 影视媒体库: ${mediaDbs.map((d) => d.title).join(", ") || "无"}`);
-      for (const d of mediaDbs) {
-        log(`🔎 现有封面字段 [${d.title}] type=${d.poster_type} posters=${JSON.stringify((d.posters || "").slice(0, 160))}`);
-      }
-    } catch (e) {
-      log(`⚠️ 读取影视媒体库失败（将回退界面更新）: ${e.message}`);
-    }
-    for (const root of mediaDirs) {
-      const lib = scanner.scanLibrary(root);
-      if (!lib) {
-        result.errors.push(`目录不存在或无可识别影片: ${root}`);
-        log(`⚠️ 跳过 ${root}`);
-        continue;
-      }
-      result.libraries++;
-      log(`📚 处理媒体库: ${lib.name}（${lib.items.length} 条目）`);
-
-      // 媒体库封面生成（核心功能：每个媒体库一张 1920x1080 横幅封面）
-      try {
-        const zhName = (cfg.titleConfig || {})[lib.name]?.[0] || lib.name;
-        const enName = (cfg.titleConfig || {})[lib.name]?.[1] || "";
-        const banner = await covergen.generateLibraryBanner(lib, {
-          style: cfg.style || "cards",
-          zhName,
-          enName,
-        });
-        result.banners++;
-        const posterCount = lib.items.filter((i) => i.posterPath).length;
-        // 按用户所选格式编码（png/jpg/gif），该格式同时用于「上传影视」与「另存目录」
-        const fmt = covergen.normalizeFormat(cfg.outputFormat || "png");
-        const enc = await covergen.encodeCover(banner, fmt);
-        log(`✅ 媒体库封面生成: ${lib.name} (${(banner.length / 1024).toFixed(0)}KB→${enc.format.toUpperCase()} ${(enc.buffer.length / 1024).toFixed(0)}KB) 海报${posterCount}/${lib.items.length}`);
-
-        // 优先 writer 直写（写 trim.media/img + 更新 sqlite posters，最可靠、不依赖影视 UI）
-        let applied = false;
-        if (mediaDbs && mediaDbs.length) {
-          const mdb = mediaDbs.find((d) => d.title === lib.name);
-            if (mdb && mdb.guid) {
-              try {
-                const imgRoot = cfg.metaDir
-                  ? `${cfg.metaDir.replace(/\/$/, "")}/img`
-                  : writer.discoverImgRoot()
-                  || writer.imgRootFromPath(mdb.path, "");
-                if (!imgRoot) throw new Error("无法定位 trim.media img 目录（需配置 metaDir 或影视元数据可访问）");
-                log(`📝 imgRoot: ${imgRoot}（媒体库路径: ${mdb.path || "未知"}）`);
-                const w = await writer.writeMediaDbPoster({ guid: mdb.guid, cover: enc.buffer, ext: enc.ext, imgRoot });
-              applied = true;
-              lastCoverSrcs[lib.name] = w.relPath;
-              result.updates++;
-              result.details.push(`已直写影视媒体库: ${lib.name} (${w.relPath}) 清缓存${w.cacheCleared}`);
-              log(`✅ 已直写影视媒体库封面: ${lib.name} (${w.relPath}) 清缓存${w.cacheCleared} 文件${w.fileSize}B`);
-              if (w.dbg) {
-                for (const line of String(w.dbg).split("\n")) {
-                  if (line.startsWith("DBG_")) log(`🔎 ${lib.name} ${line.slice(0, 500)}`);
-                }
-              }
-            } catch (e) {
-              result.errors.push(`直写失败 ${lib.name}: ${e.message}`);
-              log(`⚠️ writer 直写失败 ${lib.name}: ${e.message}，回退界面更新`);
-            }
-          } else {
-            log(`⚠️ 未在影视中匹配到媒体库「${lib.name}」，回退界面更新`);
-          }
-        }
-
-        // writer 不可用 → 回退 Playwright 界面更新（登录影视 Web UI → 进媒体库 → 上传封面）
-        if (!applied && cfg.mediaUser && cfg.mediaPass) {
-          try {
-            // 封面先落盘（uiupdater 需要文件路径供 filechooser 上传）
-            const coverFile = path.join(os.tmpdir(), `media-cover-${Date.now()}-${sanitize(lib.name)}.${enc.ext}`);
-            fs.writeFileSync(coverFile, enc.buffer);
-            const upd = await uiUpdater.updateLibraryCover({
-              username: cfg.mediaUser,
-              password: cfg.mediaPass,
-              libraryName: lib.name,
-              imagePath: coverFile,
-              baseUrl: cfg.mediaWebUrl || "http://localhost:8005",
-              headless: true,
-              _lastCoverSrc: lastCoverSrcs[lib.name] || "",
-            });
-            lastCoverSrcs[lib.name] = upd.coverSrc || lastCoverSrcs[lib.name];
-            fs.rmSync(coverFile, { force: true });
-            result.updates++;
-            result.details.push(`已通过影视界面更新: ${lib.name}${upd.coverSrc ? " (" + upd.coverSrc.slice(0, 60) + ")" : ""}`);
-            log(`🖥 已模拟真人操作更新影视封面: ${lib.name}`);
-          } catch (e) {
-            result.errors.push(`界面更新失败 ${lib.name}: ${e.message}`);
-            log(`❌ 界面更新失败 ${lib.name}: ${e.message}`);
-          }
-        } else if (!applied) {
-          result.errors.push(`${lib.name} 未更新（writer 不可用且未配置影视账号）`);
-          log(`⚠️ ${lib.name} 未更新（writer 不可用且未配置影视账号）`);
-        }
-
-        // 备份输出（可选，供预览/审计）
-        const bannerPath = await saveBanner(cfg, lib, enc);
-        result.details.push(`输出: ${lib.name} -> ${bannerPath}`);
-      } catch (e) {
-        result.errors.push(`媒体库封面生成失败 ${lib.name}: ${e.message}`);
-        log(`❌ 媒体库封面生成失败 ${lib.name}: ${e.message}`);
-      }
-    }
-    result.finished = new Date().toISOString();
-    log(`🏁 全量更新完成：${result.banners} 张封面 / ${result.updates} 次界面更新 / ${result.errors.length} 错误`);
-  } catch (e) {
-    result.errors.push(`主流程异常: ${e.message}`);
-    log(`❌ 主流程异常: ${e.message}`);
-  } finally {
-    state.running = false;
-    state.lastRun = new Date().toISOString();
-    state.lastResult = result;
-    try {
-      history.add(result);
-    } catch (e) {
-      log(`⚠️ 历史记录写入失败: ${e.message}`);
-    }
+// 只在本机开发端口或飞牛管理员网关提供配置、预览及写入服务。
+app.use(['/api', `${GATEWAY_PREFIX}/api`], (req,res,next)=>{
+  if (process.env.TRIM_APPDEST && !getGatewayUser(req).isAdmin) {
+    return res.status(403).json({ok:false,error:'仅限飞牛管理员'});
   }
-  return { ok: true, data: result };
+  res.set('Cache-Control','no-store');
+  next();
+});
+function coverOptions(cfg,lib) {
+  const old = cfg.titleConfig?.[lib.name] || [];
+  const custom = cfg.libraryOptions?.[lib.path] || {};
+  return {style:cfg.style, background:cfg.background, color:cfg.color, blur:cfg.blur, font:cfg.font,
+    showEnglish:cfg.showEnglish, ...custom,
+    zhName:(custom.zhName ?? old[0]) || cfg.mediaNames?.[lib.path] || lib.name,
+    enName:custom.enName ?? old[1] ?? ''};
+}
+function demoLibrary() {
+  const dir=path.join(__dirname,'samples');
+  const items=Array.from({length:12},(_,i)=>({
+    posterPath:path.join(dir,`${i}.jpg`),
+    backdropPath:i<3?path.join(dir,i===0?'backdrop.jpg':`scene-${i}.jpg`):null,
+  }));
+  return {name:'电影',path:'',items};
+}
+// 滑动配色和切换风格不重复遍历 NAS；正式生成始终重新扫描。
+let lastScan, previewJobs=0;
+app.post(['/api/preview',`${GATEWAY_PREFIX}/api/preview`],async(req,res)=>{
+  if (previewJobs>=3) return res.status(429).json({error:'预览繁忙，请重试'});
+  previewJobs++;
+  try {
+    const {root,options={},format='png',refresh}=req.body;
+    if (root && (typeof root!=='string' || !path.isAbsolute(root))) throw new Error('请填写绝对路径');
+    if (!lastScan || refresh || lastScan.root!==root || Date.now()-lastScan.time>60000) {
+      lastScan={root,time:Date.now(),lib:root?scanner.scanLibrary(root):demoLibrary()};
+    }
+    if(!lastScan.lib) throw new Error('未找到影片，请检查媒体库目录');
+    const enc=await covergen.renderCover(lastScan.lib,options,covergen.normalizeFormat(format));
+    res.set('X-Cover-Style',enc.style).type(enc.ext).send(enc.buffer);
+  } catch(e) {res.status(400).json({error:e.message});}
+  finally {previewJobs--;}
+});
+function matchLibrary(dbs,lib,name) {
+  const samePath=dbs.filter(d=>typeof d.path==='string' && d.path && path.normalize(d.path).replace(/[\\/]$/,'')===path.normalize(lib.path).replace(/[\\/]$/,''));
+  const matches=samePath.length?samePath:dbs.filter(d=>d.title===name && !d.path);
+  if(matches.length>1) throw new Error('媒体库匹配不唯一');
+  if(!matches.length && dbs.some(d=>d.title===name)) throw new Error('同名媒体库路径不匹配');
+  return matches[0];
+}
+app.get(['/api/thumb/:id',`${GATEWAY_PREFIX}/api/thumb/:id`],(req,res)=>{
+  const thumb=thumbnails.get(req.params.id);
+  if(!thumb) return res.sendStatus(404);
+  res.type('jpg').send(thumb);
+});
+async function applyCover(cfg,dbs,lib,enc,file) {
+  const name=cfg.mediaNames?.[lib.path] || lib.name;
+  const db=matchLibrary(dbs,lib,name);
+  if(db?.guid) {
+    try {
+      const imgRoot=cfg.metaDir?path.join(cfg.metaDir,'img'):writer.discoverImgRoot()||writer.imgRootFromPath(db.path,'');
+      const result=await writer.writeMediaDbPoster({guid:db.guid,cover:enc.buffer,ext:enc.ext,imgRoot});
+      lastCoverSrcs.set(lib.path,result.relPath);
+      return '已写入影视';
+    } catch(e) { if(!cfg.mediaUser||!cfg.mediaPass) throw e; log(`${name} · ${e.message}`); }
+  }
+  if(!cfg.mediaUser || !cfg.mediaPass) throw new Error('未匹配媒体库，也未配置影视账号');
+  const upd=await uiUpdater.updateLibraryCover({username:cfg.mediaUser,password:cfg.mediaPass,
+    libraryName:db?.title||name,imagePath:file,baseUrl:cfg.mediaWebUrl||'http://localhost:8005',headless:true,
+    _lastCoverSrc:lastCoverSrcs.get(lib.path)||''});
+  if(!upd.applied || !upd.coverSrc || upd.coverSrc===lastCoverSrcs.get(lib.path)) throw new Error('上传后未能确认封面变化');
+  lastCoverSrcs.set(lib.path,upd.coverSrc);
+  return '已通过网页更新';
+}
+// 只允许在已配置的目录集合内选择；空数组绝不解释成“全部”。
+function selectedDirs(cfg,body={}) {
+  const configured=[...new Set(cfg.mediaDirs.filter(Boolean))];
+  if (!configured.length) throw new Error('请先添加媒体库');
+  if (!body || typeof body!=='object' || Array.isArray(body)) throw new Error('生成范围无效');
+  const modes=['root','roots','all'].filter(key=>Object.hasOwn(body,key));
+  if (modes.length>1 || (modes.length===0 && Object.keys(body).length)) throw new Error('生成范围无效');
+  // 兼容 1.2 的 {root:""} 和空请求。
+  if(!modes.length || body.all===true || body.root==='') return configured;
+  const selected=modes[0]==='root'?[body.root]:body.roots;
+  if(!Array.isArray(selected) || !selected.length) throw new Error('请至少选择一个媒体库');
+  if(selected.some(d=>typeof d!=='string' || !configured.includes(d))) throw new Error('媒体库列表已变化，请刷新后重试');
+  return [...new Set(selected)];
+}
+async function runUpdate(trigger='manual',cfg=configMod.loadConfig(),selection=null,design={}) {
+  if(state.running) return;
+  state.running=true;
+  const result={trigger,design,started:new Date().toISOString(),libraries:0,banners:0,updates:0,errors:[],details:[],entries:[]};
+  state.currentResult=result;
+  thumbnails.clear();
+  try {
+    const dirs=selection||selectedDirs(cfg);
+    result.entries=dirs.map(root=>({
+      root,name:cfg.mediaNames?.[root]||path.basename(root),
+      style:covergen.normalizeStyle(design.style||cfg.libraryOptions?.[root]?.style||cfg.style),
+      status:'waiting',
+    }));
+    log(`${cfg.autoWrite?'更新':'生成'}封面 · ${dirs.length} 个媒体库`);
+    let dbs=[];
+    if(cfg.autoWrite) {
+      try { dbs=await writer.listMediaDbs(); } catch { log('无法直接读取影视，将尝试网页上传'); }
+    }
+    for (const entry of result.entries) {
+      const {root}=entry;
+      try {
+        entry.status='rendering';
+        const lib=scanner.scanLibrary(root);
+        if(!lib) throw new Error('未找到影片');
+        result.libraries++;
+        const enc=await covergen.renderCover(lib,{...coverOptions(cfg,lib),...design},cfg.outputFormat);
+        entry.style=enc.style;
+        const file=await saveBanner(cfg,lib,enc);
+        entry.output=file;
+        entry.status='generated';
+        result.banners++;
+        result.details.push(file);
+        try {
+          const thumb=await sharp(enc.buffer).resize(288,162).jpeg({quality:82}).toBuffer();
+          entry.thumb=crypto.randomUUID();
+          thumbnails.set(entry.thumb,thumb);
+        } catch { /* 缩略图不影响导出或更新 */ }
+        log(`${lib.name} · ${enc.width} × ${enc.height} · ${file}`);
+        if(cfg.autoWrite) {
+          entry.status='applying';
+          const detail=await applyCover(cfg,dbs,lib,enc,file);
+          result.updates++;
+          entry.status='applied';
+          log(`${lib.name} · ${detail}`);
+        }
+      } catch(e) {
+        entry.status='failed';
+        entry.error=e.message;
+        const error=`${root} · ${e.message}`;result.errors.push(error);log(error);
+      }
+    }
+  } catch(e) {result.errors.push(e.message);log(e.message);}
+  finally {
+    result.finished=new Date().toISOString();
+    state.running=false; state.lastRun=result.finished; state.lastResult=result; state.currentResult=null;
+    history.add(result);
+    log(`已生成 ${result.banners} · 已应用 ${result.updates} · 失败 ${result.errors.length}`);
+  }
 }
 
 function sanitize(name) {
@@ -229,7 +232,8 @@ function sanitize(name) {
 async function saveBanner(cfg, lib, enc) {
   const ext = (enc && enc.ext) || covergen.normalizeFormat(cfg.outputFormat || "png");
   const buf = enc && enc.buffer;
-  const base = sanitize(lib.name);
+  const dup = cfg.mediaDirs.filter(d=>sanitize(path.basename(d))===sanitize(lib.name)).length>1;
+  const base = sanitize(lib.name)+(dup?'-'+crypto.createHash('sha256').update(lib.path).digest('hex').slice(0,6):'');
   const candidates = [];
   if (cfg.outputDir) {
     candidates.push(path.join(cfg.outputDir, base));
@@ -245,84 +249,74 @@ async function saveBanner(cfg, lib, enc) {
     try {
       const outPath = p.replace(/\.(png|jpe?g|gif|webp)$/i, "") + "." + ext;
       fs.mkdirSync(path.dirname(outPath), { recursive: true });
-      fs.writeFileSync(outPath, buf);
+      const tmp = `${outPath}.${crypto.randomUUID()}.tmp`;
+      try {fs.writeFileSync(tmp,buf,{flag:'wx'});fs.renameSync(tmp,outPath);}
+      finally {fs.rmSync(tmp,{force:true});}
       return outPath;
     } catch (e) {
       lastErr = e;
-      log(`⚠️ 写入失败 ${p}: ${e.message}`);
+      log(` 写入失败 ${p}: ${e.message}`);
     }
   }
   throw new Error(`所有输出位置都不可写: ${lastErr && lastErr.message}`);
 }
 
 // ============ 定时任务 ============
+function setupWatcher(cfg) {
+  watcher.start(cfg, () => cfg.mediaDirs, added => {
+    const latest = configMod.loadConfig();
+    const roots = [...new Set(added.map(item => item.root))].filter(root => latest.mediaDirs.includes(root));
+    if (latest.watchEnabled && roots.length) void runUpdate('watch', latest, roots);
+  });
+}
+let scheduledTask;
 function setupCron(cfg) {
-  try {
-    cron.getTasks().forEach((t) => t.stop());
-  } catch (e) {
-    log(`⚠️ 清理旧定时任务失败: ${e.message}`);
-  }
+  scheduledTask?.destroy();
+  scheduledTask = null;
   if (!cfg.enabled || !cfg.cron) return;
   if (!cron.validate(cfg.cron)) {
-    log(`⚠️ 无效 cron 表达式: ${cfg.cron}`);
+    log(` 无效 cron 表达式: ${cfg.cron}`);
     return;
   }
-  cron.schedule(cfg.cron, () => {
+  scheduledTask = cron.schedule(cfg.cron, () => {
     runUpdate("scheduled");
   });
-  log(`✅ 定时任务已启动: ${cfg.cron}`);
-}
-
-// ============ 媒体入库监听 ============
-function setupWatcher(cfg) {
-  try {
-    const r = watcher.start(
-      cfg,
-      () => configMod.loadConfig().mediaDirs || [],
-      (added) => {
-        const names = added.map((a) => a.name).slice(0, 5).join("、");
-        log(`🆕 检测到新媒体入库（${added.length} 条：${names}${added.length > 5 ? "…" : ""}），自动更新封面`);
-        runUpdate("watch");
-      }
-    );
-    if (r.running) {
-      log(`👀 入库监听已启动：每 ${Math.round(r.intervalSec / 60)} 分钟检查一次`);
-    } else {
-      log("👀 入库监听未开启");
-    }
-  } catch (e) {
-    log(`⚠️ 入库监听启动失败: ${e.message}`);
-  }
+  log(` 定时任务已启动: ${cfg.cron}`);
 }
 
 // ============ API ============
 // 配置
 app.get(["/api/config", `${GATEWAY_PREFIX}/api/config`], api(async (req) => {
   const cfg = configMod.loadConfig();
+  // 返回脱敏配置（不返回敏感字段）
   const user = getGatewayUser(req);
-  // 不下发影视密码：只告知「是否已设置」，前端留空表示保持不变
-  const { mediaPass, ...safe } = cfg;
-  return { cfg: { ...safe, mediaPass: "", mediaPassSet: !!mediaPass }, user };
+  const hasPassword = Boolean(cfg.mediaPass);
+  delete cfg.mediaPass;
+  cfg.style = covergen.normalizeStyle(cfg.style);
+  return { cfg, user, hasPassword, mediaPassSet: hasPassword };
 }));
 
 app.post(["/api/config", `${GATEWAY_PREFIX}/api/config`], api(async (req) => {
   const cfg = configMod.loadConfig();
   const patch = req.body || {};
-  const next = { ...cfg, ...patch };
-  // mediaPass 未出现（undefined）→ 沿用原密码；显式传 "" 表示清除
-  if (patch.mediaPass === undefined) next.mediaPass = cfg.mediaPass;
+  const allowed = new Set([...Object.keys(configMod.DEFAULT_CONFIG), 'font','showEnglish','color','blur','previewTitles']);
+  const next = { ...cfg, ...Object.fromEntries(Object.entries(patch).filter(([k])=>allowed.has(k))) };
+  if (!Array.isArray(next.mediaDirs) || next.mediaDirs.some(d=>typeof d!=='string'||!path.isAbsolute(d))) throw new Error('媒体库路径须为绝对路径');
+  if (next.outputDir && !path.isAbsolute(next.outputDir)) throw new Error('输出目录须为绝对路径');
+  if (next.mediaWebUrl && !/^https?:$/.test(new URL(next.mediaWebUrl).protocol)) throw new Error('影视地址须为 HTTP 或 HTTPS');
+  if (next.mediaWebUrl!==cfg.mediaWebUrl && !Object.hasOwn(patch,'mediaPass')) next.mediaPass='';
+  if (!next.libraryOptions || !next.mediaNames || !next.titleConfig || typeof next.libraryOptions!=='object' || typeof next.titleConfig!=='object' || typeof next.mediaNames!=='object') throw new Error('媒体库设置无效');
+  if (typeof next.watchEnabled!=='boolean' || !Number.isInteger(next.watchIntervalMin) || next.watchIntervalMin<1 || next.watchIntervalMin>60) throw new Error('入库监听设置无效');
+  if (typeof next.autoWrite!=='boolean') throw new Error('写入开关无效');
+  if (!covergen.FORMATS.includes(next.outputFormat)) throw new Error('图片格式无效');
   // 校验 cron
   if (next.cron && !cron.validate(next.cron)) {
     throw new Error(`无效的定时表达式: ${next.cron}`);
   }
-  // 媒体库目录必须是数组
-  if (next.mediaDirs && !Array.isArray(next.mediaDirs)) {
-    throw new Error("mediaDirs 必须是数组");
-  }
   configMod.saveConfig(next);
   setupCron(next);
-  setupWatcher(next);
-  log("💾 配置已保存并生效");
+  if (['watchEnabled','watchIntervalMin','watchCooldownMin','mediaDirs'].some(k => JSON.stringify(cfg[k]) !== JSON.stringify(next[k]))) setupWatcher(next);
+  log(" 配置已保存并生效");
   return { saved: true };
 }));
 
@@ -376,8 +370,10 @@ app.get(["/api/mediadbs", `${GATEWAY_PREFIX}/api/mediadbs`], api(async () => {
 app.post(["/api/testauth", `${GATEWAY_PREFIX}/api/testauth`], api(async (req) => {
   const cfg = configMod.loadConfig();
   const user = (req.body && req.body.mediaUser) || cfg.mediaUser;
-  const pass = (req.body && req.body.mediaPass) || cfg.mediaPass;
+
   const base = (req.body && req.body.apiBase) || cfg.mediaWebUrl || "http://localhost:8005";
+  if (!/^https?:$/.test(new URL(base).protocol)) throw new Error("影视地址须为 HTTP 或 HTTPS");
+  const pass = req.body?.mediaPass ?? (base===cfg.mediaWebUrl?cfg.mediaPass:"");
   if (!user || !pass) throw new Error("请填写影视账号和密码");
   const libs = await uiUpdater.listLibraries({
     username: user,
@@ -390,26 +386,40 @@ app.post(["/api/testauth", `${GATEWAY_PREFIX}/api/testauth`], api(async (req) =>
     baseUrl: base,
     libraries: libs.map((l) => l.name),
     libraryPaths: libs.map((l) => l.path).filter(Boolean),
+    mediaNames: Object.fromEntries(libs.filter(l=>l.path).map(l=>[l.path,l.name])),
     ok: true,
   };
 }));
 
 // 立即更新
-app.post(["/api/run", `${GATEWAY_PREFIX}/api/run`], api(async () => {
+app.post(["/api/run", `${GATEWAY_PREFIX}/api/run`], api(async (req) => {
   if (state.running) throw new Error("已有任务在运行，请稍后");
   // 异步执行，先返回
-  setTimeout(() => runUpdate("manual"), 50);
-  return { started: true };
+  const cfg=configMod.loadConfig();
+  const selected=selectedDirs(cfg,req.body);
+  if(req.body?.autoWrite!==undefined && req.body.autoWrite!==cfg.autoWrite) throw new Error('写入设置已变化，请刷新后重试');
+  // 统一样式只对本次任务生效，不接受标题、输出路径或账号等配置。
+  const design={};
+  if(req.body?.design) {
+    const shared=req.body.design;
+    if(!covergen.STYLES.includes(shared.style)) throw new Error('无效的封面风格');
+    for (const k of ['style','background','color','blur','font','showEnglish']) {
+      if (Object.hasOwn(shared,k)) design[k]=shared[k];
+    }
+  }
+  void runUpdate("manual",cfg,selected,design);
+  return { started: true, count:selected.length };
 }));
 
 // 状态
 app.get(["/api/status", `${GATEWAY_PREFIX}/api/status`], api(async () => {
   return {
     running: state.running,
+    watcher: watcher.status(),
+    currentResult: state.currentResult || null,
     lastRun: state.lastRun,
     lastResult: state.lastResult,
     log: state.log.slice(-60),
-    watcher: watcher.status(),
     env: {
       appdest: process.env.TRIM_APPDEST || null,
       pkgetc: process.env.TRIM_PKGETC || null,
@@ -418,7 +428,6 @@ app.get(["/api/status", `${GATEWAY_PREFIX}/api/status`], api(async () => {
   };
 }));
 
-// 历史记录（已完成任务的结果快照）
 app.get(["/api/history", `${GATEWAY_PREFIX}/api/history`], api(async (req) => {
   const limit = req.query && req.query.limit;
   const items = history.list(limit);
@@ -430,7 +439,7 @@ app.get(["/api/history", `${GATEWAY_PREFIX}/api/history`], api(async (req) => {
 
 app.post(["/api/history/clear", `${GATEWAY_PREFIX}/api/history/clear`], api(async () => {
   history.clear();
-  log("🧹 历史记录已清空");
+  log("历史记录已清空");
   return { cleared: true };
 }));
 
@@ -454,16 +463,16 @@ function listen(callback) {
     const server = http.createServer(app);
     server.listen(sock, () => {
       fs.chmodSync(sock, 0o777);
-      log(`✅ 服务已启动（Unix Socket: ${sock}）`);
+      log(` 服务已启动（Unix Socket: ${sock}）`);
       callback && callback();
     });
     server.on("error", (e) => {
-      log(`❌ Socket 监听失败: ${e.message}`);
+      log(` Socket 监听失败: ${e.message}`);
       process.exit(1);
     });
   } else {
-    const server = app.listen(PORT, () => {
-      log(`✅ 服务已启动（开发模式: http://localhost:${PORT}${GATEWAY_PREFIX}/）`);
+    const server = app.listen(PORT, "127.0.0.1", () => {
+      log(`服务已启动（开发模式: http://127.0.0.1:${server.address().port}${GATEWAY_PREFIX}/）`);
       callback && callback();
     });
   }
@@ -476,7 +485,7 @@ function main() {
   listen(() => {
     // 安装后首次启动立即跑一次（updateNow 开关）
     if (cfg.updateNow) {
-      log("🚀 检测到 updateNow，立即执行一次全量更新");
+      log("检测到 updateNow，立即执行一次全量更新");
       const next = { ...cfg, updateNow: false };
       configMod.saveConfig(next);
       runUpdate("first-run");

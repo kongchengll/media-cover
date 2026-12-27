@@ -119,29 +119,18 @@ con.execute("PRAGMA busy_timeout=15000")
 cur = con.cursor()
 try:
     cols = [r[1] for r in cur.execute("PRAGMA table_info(item)").fetchall()]
-    print("DBG_COLS=" + json.dumps(cols)[:400])
-    samples = cur.execute("SELECT type, substr(posters,1,120) FROM item WHERE posters IS NOT NULL AND posters != '' LIMIT 12").fetchall()
-    print("DBG_SAMPLES=" + json.dumps(samples, ensure_ascii=False))
-    use_json = any((s[1] or '').strip().startswith('[') for s in samples)
-    val = json.dumps([rel], ensure_ascii=False) if use_json else rel
-    print("DBG_USE_JSON=" + ("1" if use_json else "0"))
-    sel = ["posters"]
-    for c in ("poster_type", "poster_width", "poster_height"):
-        if c in cols:
-            sel.append(c)
-    row = cur.execute("SELECT " + ",".join(sel) + " FROM item WHERE guid=? AND type='MediaDB'", (guid,)).fetchone()
-    print("DBG_BEFORE=" + json.dumps(row, ensure_ascii=False))
+    con.execute("BEGIN IMMEDIATE")
+    row = cur.execute("SELECT posters FROM item WHERE guid=? AND type='MediaDB'", (guid,)).fetchone()
     if row is None:
-        print("NO_MDB"); sys.exit(2)
-    sets = ["posters=?"]
-    args = [val]
-    if "poster_width" in cols: sets.append("poster_width=1920")
-    if "poster_height" in cols: sets.append("poster_height=1080")
-    if "poster_type" in cols: sets.append("poster_type=0")
-    cur.execute("UPDATE item SET " + ",".join(sets) + " WHERE guid=?", args + [guid])
+        raise ValueError("NO_MDB")
+    sample = row[0] or next((r[0] for r in cur.execute("SELECT posters FROM item WHERE type='MediaDB' AND posters IS NOT NULL AND posters!='' LIMIT 1")), '')
+    val = json.dumps([rel]) if sample.strip().startswith('[') else rel
+    changes = {"posters":val, "poster_width":int(sys.argv[4]), "poster_height":int(sys.argv[5]), "poster_type":0}
+    keys = [k for k in changes if k in cols]
+    cur.execute("UPDATE item SET " + ",".join(k+"=?" for k in keys) + " WHERE guid=? AND type='MediaDB'", [changes[k] for k in keys]+[guid])
+    if cur.rowcount != 1 or cur.execute("SELECT posters FROM item WHERE guid=? AND type='MediaDB'",(guid,)).fetchone() != (val,):
+        raise ValueError("VERIFY_FAILED")
     con.commit()
-    row2 = cur.execute("SELECT posters FROM item WHERE guid=? AND type='MediaDB'", (guid,)).fetchone()
-    print("DBG_AFTER=" + json.dumps(row2, ensure_ascii=False))
     print("OK")
 except Exception as e:
     print("ERR", e); sys.exit(1)
@@ -166,49 +155,33 @@ async function writeMediaDbPoster(opts) {
 
   if (dryRun) return { relPath: c.rel, absPath, dbUpdated: false, dryRun: true, ext, contentHash };
 
-  // 1. 写图片
-  fs.mkdirSync(path.dirname(absPath), { recursive: true });
-  fs.writeFileSync(absPath, cover);
-
-  // 1.5 清理同一媒体库的旧封面文件（旧的无指纹名 + 旧 poster- 名 + 旧分片目录）
+  if (!['png','gif','jpg','webp'].includes(ext)) throw new Error('不支持的图片格式');
+  const {width,height} = await sharp(cover).metadata();
+  if (!width || !height || cover.length<100) throw new Error('封面无效');
+  const dbPath = opts.dbPath || path.join(mediaDataDir(), 'database', 'trimmedia.db');
+  const python = opts.python || findPython();
+  fs.mkdirSync(path.dirname(absPath), {recursive:true});
+  const tmp = `${absPath}.${crypto.randomUUID()}.tmp`;
   try {
-    const base = c.hash;
-    const dirs = new Set([path.dirname(absPath)]);
-    const og = String(guid).replace(/-/g, "");
-    dirs.add(path.join(imgRoot, og.slice(0, 2), og.slice(2, 4)));
-    for (const dir of dirs) {
-      if (!fs.existsSync(dir)) continue;
-      for (const f of fs.readdirSync(dir)) {
-        if (f === c.file) continue;
-        if (f.startsWith(`upload_poster_${base}`) || f.startsWith(`poster-${guid}.`)) {
-          try { fs.rmSync(path.join(dir, f), { force: true }); } catch (e) {}
-        }
+    fs.writeFileSync(tmp,cover,{flag:'wx'});
+    if (fs.statSync(tmp).size !== cover.length) throw new Error('图片写入不完整');
+    fs.renameSync(tmp,absPath);
+  } finally { fs.rmSync(tmp,{force:true}); }
+  // 先提交并核验引用，再清缓存。超时可能发生在提交后，不能贸然删除新文件。
+  try {
+    const reply = execFileSync(python,['-c',buildDbScript(),dbPath,guid,c.rel,String(width),String(height)],{encoding:'utf8',timeout:30000});
+    if (reply.trim() !== 'OK') throw new Error(reply.trim());
+  } catch(e) { throw new Error(`数据库更新失败: ${String(e.stdout || e.message).slice(0,240)}`); }
+  const cacheCleared = clearThumbCache(imgRoot,c.x,c.y,guid,c.file);
+  // 只清理由本套件生成且带指纹的旧图，不删除飞牛原始海报。
+  try {
+    for (const f of fs.readdirSync(path.dirname(absPath))) {
+      if (f!==c.file && f.startsWith(`upload_poster_${c.hash}_`) && /_[a-f0-9]{8}\.(png|gif|webp|jpg)$/.test(f)) {
+        fs.rmSync(path.join(path.dirname(absPath),f),{force:true});
       }
     }
-  } catch (e) {}
-
-  // 2. 清缓存（含旧命名）
-  const cacheCleared = clearThumbCache(imgRoot, c.x, c.y, guid, c.file);
-
-  // 3. 更新数据库（posters = /{xx}/{yy}/{file}）
-  const dbPath = opts.dbPath || path.join(mediaDataDir(), "database", "trimmedia.db");
-  const python = opts.python || findPython();
-  let stdout = "";
-  try {
-    stdout = execFileSync(python, ["-c", buildDbScript(), dbPath, guid, c.rel], { encoding: "utf8", timeout: 30000 });
-  } catch (e) {
-    // 不用 e.message：execFileSync 的 message 会把整段 python 脚本拼进去，日志会爆
-    const detail = (e.stderr || e.stdout || "").toString().trim() || `exit ${e.status == null ? "?" : e.status}`;
-    throw new Error(`数据库更新失败: ${detail.slice(0, 300)}`);
-  }
-  if (!/OK/.test(stdout)) throw new Error(`数据库更新异常: ${stdout.trim().slice(0, 300)}`);
-
-  // 4. 验证
-  if (!fs.existsSync(absPath)) throw new Error(`图片写入验证失败: ${absPath} 不存在`);
-  const fileSize = fs.statSync(absPath).size;
-  if (fileSize < 100) throw new Error(`图片写入验证失败: ${absPath} 仅 ${fileSize} 字节`);
-
-  return { relPath: c.rel, absPath, dbUpdated: true, bytes: cover.length, cacheCleared, verified: true, fileSize, ext, dbg: stdout.trim() };
+  } catch { /* 清理失败不影响已提交的写入 */ }
+  return {relPath:c.rel, absPath, dbUpdated:true, bytes:cover.length,cacheCleared,verified:true,fileSize:cover.length,ext};
 }
 
 function findPython() {
@@ -251,8 +224,7 @@ finally:
     const out = execFileSync(python || findPython(), ["-c", script, dbPath2], { encoding: "utf8", timeout: 30000 });
     return JSON.parse(out.trim());
   } catch (e) {
-    const detail = (e.stderr || e.stdout || "").toString().trim() || `exit ${e.status == null ? "?" : e.status}`;
-    throw new Error(`媒体库列表查询失败: ${detail.slice(0, 300)}`);
+    throw new Error(`媒体库列表查询失败: ${(e.stdout || e.message || "").toString().slice(0, 300)}`);
   }
 }
 

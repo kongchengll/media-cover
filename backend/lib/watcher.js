@@ -123,7 +123,7 @@ function start(cfg, getRoots, onNew) {
   const intervalSec = Math.max(60, Math.min(3600, (Number(cfg.watchIntervalMin) || 3) * 60));
   state.intervalSec = intervalSec;
   // 起步先建基线（延迟 3 秒，等目录挂载就绪）
-  setTimeout(() => {
+  state.initialScan = setTimeout(() => {
     try {
       state.baseline = snapshot((getRoots() || []).filter(Boolean));
       state.lastCheck = new Date().toISOString();
@@ -141,6 +141,7 @@ function start(cfg, getRoots, onNew) {
 }
 
 function stop() {
+  clearTimeout(state.initialScan);
   if (state.timer) clearInterval(state.timer);
   state.timer = null;
   state.baseline = null;

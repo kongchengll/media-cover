@@ -9,7 +9,7 @@
  *     {name}-poster.png | {name}-poster.jpg (电影/剧集)
  *     poster.png / poster.jpg               (剧集通用)
  *     folder.jpg / folder.png               (通用)
- * - trim.media 元数据目录中按影片名命名的图片（兜底）
+ * - backdrop / fanart 单独作为横版素材
  */
 const fs = require("fs");
 const path = require("path");
@@ -35,7 +35,7 @@ function addedTimeMs(p) {
 
 /** 计算一个条目（目录+视频文件）的入库时间：取目录与其中视频文件里最新的那个 */
 function itemAddedTime(dir, videos) {
-  let t = addedTimeMs(dir);
+  let t = dir ? addedTimeMs(dir) : 0;
   for (const v of videos || []) {
     const vt = addedTimeMs(v);
     if (vt > t) t = vt;
@@ -87,22 +87,38 @@ function findPosterInTree(dir, name) {
   return null;
 }
 
-/**
- * 扫描单个媒体库根目录。
- * @param {string} root 媒体库根目录
- * @returns {object|null} { name, path, items: [{ title, dir, videos, posterPath }] }
- */
+function imageIndex(files) {
+  const index = new Map();
+  for (const f of files) {
+    if (f.isFile() && /\.(png|jpe?g|webp)$/i.test(f.name)) {
+      index.set(path.parse(f.name).name.toLowerCase(), f.name);
+    }
+  }
+  return index;
+}
+
+function findArtwork(files, name, kind) {
+  const stems = kind === "wide" ? ["backdrop", "fanart"] : ["poster", "folder", "cover"];
+  const names = stems.map(s => `${name}-${s}`);
+  if (kind === "poster") names.push(name);
+  names.push(...stems);
+  for (const stem of names) {
+    const file = files.get(stem.toLowerCase());
+    if (file) return file;
+  }
+}
+
 function scanLibrary(root) {
   if (!fs.existsSync(root)) return null;
   const items = [];
 
   // 1. 子目录作为条目（一部影片/剧集一个文件夹）
-  const subDirs = fs
-    .readdirSync(root, { withFileTypes: true })
-    .filter((d) => d.isDirectory());
+  const entries = fs.readdirSync(root, { withFileTypes: true });
+  const subDirs = entries.filter(d => d.isDirectory());
   for (const d of subDirs) {
     const dir = path.join(root, d.name);
-    const candidates = fs.readdirSync(dir, { withFileTypes: true });
+    let candidates;
+    try { candidates = fs.readdirSync(dir, { withFileTypes: true }); } catch { continue; }
     const videos = [];
     // 本层视频
     const direct = candidates.filter((c) => c.isFile() && isVideo(c.name));
@@ -119,27 +135,34 @@ function scanLibrary(root) {
       }
     }
     if (videos.length === 0) continue;
+    const images = imageIndex(candidates);
+    const wide = findArtwork(images, d.name, "wide");
+    const poster = findArtwork(images, d.name, "poster");
     items.push({
       title: d.name,
       dir,
       videos,
-      posterPath: findPosterInTree(dir, d.name),
+      posterPath: poster ? path.join(dir, poster) : findPosterInTree(dir, d.name),
+      backdropPath: wide ? path.join(dir, wide) : null,
       addedTime: itemAddedTime(dir, videos),
     });
   }
 
   // 2. 根目录下直接的视频文件（整库是一堆散片）
-  const directVideos = fs
-    .readdirSync(root, { withFileTypes: true })
-    .filter((c) => c.isFile() && isVideo(c.name))
-    .map((c) => path.join(root, c.name));
-  if (directVideos.length > 0) {
+  const directVideos = entries.filter(c => c.isFile() && isVideo(c.name));
+  const images = imageIndex(entries);
+  for (const video of directVideos) {
+    const name = path.parse(video.name).name;
+    const poster = findArtwork(images, name, "poster");
+    const wide = findArtwork(images, name, "wide");
+    const videos = [path.join(root, video.name)];
     items.push({
-      title: path.basename(root),
+      title: name,
       dir: root,
-      videos: directVideos,
-      posterPath: findPosterInTree(root, path.basename(root)),
-      addedTime: itemAddedTime(root, directVideos),
+      videos,
+      posterPath: poster ? path.join(root, poster) : null,
+      backdropPath: wide ? path.join(root, wide) : null,
+      addedTime: itemAddedTime(null, videos),
     });
   }
 

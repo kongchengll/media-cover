@@ -1,466 +1,348 @@
-/**
- * 封面生成引擎（v7：六种风格）
- *
- * 风格（16:9 / 1920×1080，供飞牛影视媒体库卡片使用）：
- *  1) cards     海报叠放 —— 鲜艳渐变底 + 左侧大标题 + 右侧扇形叠放海报卡片（参考图1）
- *  2) backdrop  全屏海报 —— 影片海报铺满全屏 + 左侧暗色渐变 + 左侧标题（参考图2）
- *  3) grid      海报墙   —— 柔和底色 + 左侧标题 + 右侧斜向海报网格墙（参考图3）
- *  4) center    居中标题 —— 鲜艳渐变纯色底 + 居中大标题与英文副标题（参考图4）
- *  5) split     左右分栏 —— 左侧主题纯色标题区 + 右侧海报满幅（v7 新增）
- *  6) film      胶片长条 —— 暗色底 + 倾斜胶片带内嵌海报 + 左上标题（v7 新增）
- *
- * 依赖 sharp（跨平台二进制由 npm install --os=linux 打包）。
- */
-const fs = require("fs");
-const path = require("path");
-// 必须在 sharp 之前注册字体（写 fontconfig 配置），否则中文会渲染成方框
-const fonts = require("./fonts");
-const fontInfo = fonts.init();
-const sharp = require("sharp");
-
-let gifenc = null;
-try { gifenc = require("gifenc"); } catch (e) { gifenc = null; }
-
-// librsvg 不认 @font-face，这里用 fontconfig 里的真实字体族名
-const FONT_ZH = fontInfo.family;
-const FONT_EN = fontInfo.family;
-
-const FORMATS = ["png", "jpg", "gif"];
-function normalizeFormat(f) {
-  const s = String(f || "png").toLowerCase();
-  if (s === "jpeg") return "jpg";
-  if (s === "webp") return "webp";
-  if (s === "gif") return "gif";
-  return FORMATS.includes(s) ? s : "png";
-}
-
-const STYLES = ["cards", "backdrop", "grid", "center", "split", "film"];
-/** 旧风格 id → 新风格（v5 及更早配置平滑迁移） */
-const STYLE_ALIAS = {
-  collage: "cards", "poster-wall": "cards", tilted: "cards", filmstrip: "cards",
-  poster: "cards", featured: "cards", spotlight: "cards", cinematic: "cards",
-  wide: "backdrop", minimal: "backdrop", gradient: "backdrop",
-  fullscreen: "backdrop", glass: "backdrop",
-};
-function normalizeStyle(s) {
-  const v = String(s || "").toLowerCase();
-  if (STYLES.includes(v)) return v;
-  if (STYLE_ALIAS[v]) return STYLE_ALIAS[v];
-  return "cards";
-}
-
-function resolveFontDir() {
-  return fonts.fontDir();
-}
-/** 字体通过 fontconfig 注册后，SVG 内无需再写 @font-face（librsvg 也不支持） */
-function getFontFace() {
-  return "";
-}
-function esc(s) {
-  return String(s == null ? "" : s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
-}
-async function posterToDataUri(src, w, h) {
-  try {
-    const buf = await sharp(src).resize(w, h, { fit: "cover", position: "centre" }).jpeg({ quality: 84 }).toBuffer();
-    return `data:image/jpeg;base64,${buf.toString("base64")}`;
-  } catch (e) { return null; }
-}
-async function extractThemeColor(src) {
-  try {
-    const { data, info } = await sharp(src).resize(40, 60, { fit: "cover" }).raw().toBuffer({ resolveWithObject: true });
-    let r = 0, g = 0, b = 0, n = 0;
-    for (let i = 0; i < data.length; i += info.channels) { r += data[i]; g += data[i + 1]; b += data[i + 2]; n++; }
-    r = Math.round((r / n) * 0.82); g = Math.round((g / n) * 0.82); b = Math.round((b / n) * 0.82);
-    return { r: Math.min(255, r + 26), g: Math.min(255, g + 26), b: Math.min(255, b + 26) };
-  } catch (e) { return { r: 34, g: 40, b: 58 }; }
-}
+// 16:9 封面。预览、静态导出和动画共享同一份素材选择与排版。
+const path = require('path');
+const fonts = require('./fonts');
+const sans = fonts.init();
+const sharp = require('sharp');
+const { GIFEncoder, quantize, applyPalette } = require('gifenc');
 const W = 1920, H = 1080;
-function hex(c) { const h = (x) => Math.max(0, Math.min(255, Math.round(x))).toString(16).padStart(2, "0"); return `#${h(c.r)}${h(c.g)}${h(c.b)}`; }
-function shift(c, d) { return { r: Math.max(0, Math.min(255, c.r + d)), g: Math.max(0, Math.min(255, c.g + d)), b: Math.max(0, Math.min(255, c.b + d)) }; }
-
-/** 取主色的「鲜艳纯色」（保留色相，拉高饱和度、压低明度）——对齐参考图的纯色底 */
-function vivid(c, s = 0.62, l = 0.44) {
-  const r = c.r / 255, g = c.g / 255, b = c.b / 255;
-  const max = Math.max(r, g, b), min = Math.min(r, g, b), d = max - min;
-  let h = 0;
-  if (d !== 0) {
-    if (max === r) h = ((g - b) / d) % 6;
-    else if (max === g) h = (b - r) / d + 2;
-    else h = (r - g) / d + 4;
-    h *= 60; if (h < 0) h += 360;
-  }
-  const C = (1 - Math.abs(2 * l - 1)) * s;
-  const X = C * (1 - Math.abs(((h / 60) % 2) - 1));
-  const m = l - C / 2;
-  let r1, g1, b1;
-  if (h < 60) { r1 = C; g1 = X; b1 = 0; }
-  else if (h < 120) { r1 = X; g1 = C; b1 = 0; }
-  else if (h < 180) { r1 = 0; g1 = C; b1 = X; }
-  else if (h < 240) { r1 = 0; g1 = X; b1 = C; }
-  else if (h < 300) { r1 = X; g1 = 0; b1 = C; }
-  else { r1 = C; g1 = 0; b1 = X; }
-  return { r: Math.round((r1 + m) * 255), g: Math.round((g1 + m) * 255), b: Math.round((b1 + m) * 255) };
-}
-
-/** 主题色向白色稀释（grid 风格的柔和浅底） */
-function pastel(c, amount = 0.55) {
-  return {
-    r: Math.round(c.r + (255 - c.r) * amount),
-    g: Math.round(c.g + (255 - c.g) * amount),
-    b: Math.round(c.b + (255 - c.b) * amount),
-  };
-}
-
-/** 生成媒体库封面（1920×1080） */
-async function generateLibraryBanner(lib, opts = {}) {
-  const style = normalizeStyle(opts.style);
-  const zhName = opts.zhName || lib.name;
-  const enName = opts.enName || "";
-  const itemsWithPoster = lib.items.filter((i) => i.posterPath);
-  const themeSrc = itemsWithPoster[0] ? itemsWithPoster[0].posterPath : null;
-  const theme = themeSrc ? await extractThemeColor(themeSrc) : { r: 34, g: 40, b: 58 };
-
-  const spec = {
-    cards: { count: 3, w: 620, h: 880 },
-    backdrop: { count: 1, w: 1920, h: 1080 },
-    grid: { count: 12, w: 380, h: 560 },
-    center: { count: 0, w: 0, h: 0 },
-    split: { count: 1, w: 1200, h: 1080 },
-    film: { count: 3, w: 420, h: 620 },
-  }[style];
-
-  const uris = [];
-  for (const it of itemsWithPoster.slice(0, spec.count)) {
-    const u = await posterToDataUri(it.posterPath, spec.w, spec.h);
-    if (u) uris.push(u);
-  }
-
-  const fontFace = getFontFace();
-  let svg;
-  if (style === "backdrop") svg = buildBackdropSvg(uris[0], theme, zhName, enName, fontFace);
-  else if (style === "grid") svg = buildGridSvg(uris, theme, zhName, enName, fontFace);
-  else if (style === "center") svg = buildCenterSvg(theme, zhName, enName, fontFace);
-  else if (style === "split") svg = buildSplitSvg(uris[0], theme, zhName, enName, fontFace);
-  else if (style === "film") svg = buildFilmSvg(uris, theme, zhName, enName, fontFace);
-  else svg = buildCardsSvg(uris, theme, zhName, enName, fontFace);
-
-  return sharp(Buffer.from(svg)).png().toBuffer();
-}
-
-/** 左侧标题组（大标题 + 英文 + 短线） */
-function titleBlock(zhName, enName, x, cy, color, subColor, size, shadow) {
-  const s = size || 138;
-  const filter = shadow ? ` filter="url(#tsh)"` : "";
-  let out = `<text x="${x}" y="${cy}" font-family="'${FONT_ZH}'" font-size="${s}" fill="${color}" font-weight="bold"${filter}>${esc(zhName)}</text>`;
-  if (enName) out += `<text x="${x + 6}" y="${cy + s * 0.62}" font-family="'${FONT_EN}'" font-size="${Math.round(s * 0.34)}" fill="${subColor}" letter-spacing="8"${filter}>${esc(enName)}</text>`;
-  out += `<rect x="${x + 6}" y="${cy + s * 0.86}" width="${Math.round(s * 1.1)}" height="9" rx="4.5" fill="${subColor}"/>`;
-  return out;
-}
-
-/** 风格1 cards 海报叠放 —— 鲜艳渐变底 + 左大标题 + 右侧扇形叠放海报卡片（参考图1） */
-function buildCardsSvg(uris, theme, zhName, enName, fontFace) {
-  const base = vivid(theme);
-  const d1 = hex(base);
-  const d2 = hex(shift(base, 46));
-  const cx = 1430, cy = H / 2;
-  // 三张卡片扇形叠放：后 → 前
-  const cards = [
-    { rot: -14, dx: -210, dy: 30, uri: uris[2] || uris[0] || null },
-    { rot: -3, dx: -40, dy: -6, uri: uris[1] || uris[0] || null },
-    { rot: 10, dx: 140, dy: 26, uri: uris[0] || null },
-  ];
-  const pw = 540, ph = 780, rx = 34;
-  let cardEls = "";
-  cards.forEach((c, i) => {
-    if (!c.uri) return;
-    cardEls += `
-    <g transform="translate(${c.dx} ${c.dy}) rotate(${c.rot})">
-      <rect x="${-pw / 2}" y="${-ph / 2}" width="${pw}" height="${ph}" rx="${rx}" fill="#ffffff" filter="url(#csh)"/>
-      <image x="${-pw / 2}" y="${-ph / 2}" width="${pw}" height="${ph}" preserveAspectRatio="xMidYMid slice" href="${c.uri}" clip-path="url(#cc${i})"/>
-      <clipPath id="cc${i}"><rect x="${-pw / 2}" y="${-ph / 2}" width="${pw}" height="${ph}" rx="${rx}"/></clipPath>
-    </g>`;
-  });
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}">
-  <defs><style>${fontFace}</style>
-    <linearGradient id="cbg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="${d2}"/>
-      <stop offset="1" stop-color="${d1}"/>
-    </linearGradient>
-    <radialGradient id="cglow" cx="0.74" cy="0.46" r="0.6">
-      <stop offset="0" stop-color="rgba(255,255,255,0.18)"/>
-      <stop offset="1" stop-color="rgba(255,255,255,0)"/>
-    </radialGradient>
-    <filter id="csh" x="-30%" y="-30%" width="160%" height="170%">
-      <feDropShadow dx="0" dy="26" stdDeviation="36" flood-color="rgba(0,0,0,0.42)"/>
-    </filter>
-  </defs>
-  <rect width="${W}" height="${H}" fill="url(#cbg)"/>
-  <rect width="${W}" height="${H}" fill="url(#cglow)"/>
-  <g transform="translate(${cx} ${cy})">${cardEls}</g>
-  ${titleBlock(zhName, enName, 112, H / 2 - 22, "#ffffff", "rgba(255,255,255,0.92)", 158)}
-</svg>`;
-}
-
-/** 风格2 backdrop 全屏海报 —— 影片海报铺满 + 左侧暗色渐变 + 左侧标题（参考图2） */
-function buildBackdropSvg(uri, theme, zhName, enName, fontFace) {
-  const d1 = hex(theme);
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}">
-  <defs><style>${fontFace}</style>
-    <linearGradient id="bscrim" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0" stop-color="rgba(0,0,0,0.62)"/>
-      <stop offset="0.42" stop-color="rgba(0,0,0,0.34)"/>
-      <stop offset="0.68" stop-color="rgba(0,0,0,0)"/>
-    </linearGradient>
-    <linearGradient id="bvig" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0.72" stop-color="rgba(0,0,0,0)"/>
-      <stop offset="1" stop-color="rgba(0,0,0,0.3)"/>
-    </linearGradient>
-  </defs>
-  ${uri ? `<image x="0" y="0" width="${W}" height="${H}" preserveAspectRatio="xMidYMid slice" href="${uri}"/>` : `<rect width="${W}" height="${H}" fill="${d1}"/>`}
-  <rect width="${W}" height="${H}" fill="url(#bscrim)"/>
-  <rect width="${W}" height="${H}" fill="url(#bvig)"/>
-  ${titleBlock(zhName, enName, 112, H / 2 - 14, "#ffffff", "rgba(255,255,255,0.94)", 150)}
-</svg>`;
-}
-
-/** 风格3 grid 海报墙 —— 柔和底色 + 左标题 + 右侧斜向海报网格墙（参考图3） */
-function buildGridSvg(uris, theme, zhName, enName, fontFace) {
-  const base = vivid(theme, 0.5, 0.56);
-  const baseHex = hex(pastel(base, 0.18));
-  const cols = 3, rows = 4, pw = 320, ph = 470, gap = 18, rx = 18;
-  const gridW = cols * pw + (cols - 1) * gap;
-  const gridH = rows * ph + (rows - 1) * gap;
-  const startX = -(gridW / 2), startY = -(gridH / 2);
-  const cx = 1560, cy = H / 2, rot = -13;
-
-  let tiles = "";
-  for (let r = 0; r < rows; r++) {
-    for (let c = 0; c < cols; c++) {
-      const i = r * cols + c;
-      const uri = uris[i % Math.max(1, uris.length)] || null;
-      const x = startX + c * (pw + gap), y = startY + r * (ph + gap);
-      if (!uri) {
-        tiles += `<rect x="${x}" y="${y}" width="${pw}" height="${ph}" rx="${rx}" fill="rgba(255,255,255,0.35)"/>`;
-        continue;
-      }
-      tiles += `
-      <rect x="${x}" y="${y}" width="${pw}" height="${ph}" rx="${rx}" fill="#ffffff" filter="url(#gsh)"/>
-      <image x="${x}" y="${y}" width="${pw}" height="${ph}" preserveAspectRatio="xMidYMid slice" href="${uri}" clip-path="url(#gc${i})"/>
-      <clipPath id="gc${i}"><rect x="${x}" y="${y}" width="${pw}" height="${ph}" rx="${rx}"/></clipPath>`;
-    }
-  }
-
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}">
-  <defs><style>${fontFace}</style>
-    <filter id="gsh" x="-25%" y="-25%" width="150%" height="160%">
-      <feDropShadow dx="0" dy="12" stdDeviation="18" flood-color="rgba(0,0,0,0.22)"/>
-    </filter>
-    <filter id="tsh" x="-20%" y="-40%" width="140%" height="200%">
-      <feDropShadow dx="0" dy="8" stdDeviation="14" flood-color="rgba(0,0,0,0.35)"/>
-    </filter>
-  </defs>
-  <rect width="${W}" height="${H}" fill="${baseHex}"/>
-  <g transform="translate(${cx} ${cy}) rotate(${rot})">${tiles}</g>
-  ${titleBlock(zhName, enName, 112, H / 2 - 30, "#ffffff", "rgba(255,255,255,0.95)", 150, true)}
-</svg>`;
-}
-
-/** 风格4 center 居中标题 —— 鲜艳渐变纯色底 + 居中大标题与英文副标题（参考图4） */
-function buildCenterSvg(theme, zhName, enName, fontFace) {
-  const base = vivid(theme);
-  const d1 = hex(shift(base, 34));
-  const d2 = hex(shift(base, -26));
-  const s = 172;
-  let out = `<text x="${W / 2}" y="${H / 2 - 20}" font-family="'${FONT_ZH}'" font-size="${s}" fill="#ffffff" font-weight="bold" text-anchor="middle" letter-spacing="6">${esc(zhName)}</text>`;
-  if (enName) {
-    // 英文过长时拆成两行居中
-    const words = enName.split(/\s+/).filter(Boolean);
-    let lines = [enName];
-    if (enName.length > 16 && words.length > 1) {
-      const mid = Math.ceil(words.length / 2);
-      lines = [words.slice(0, mid).join(" "), words.slice(mid).join(" ")];
-    }
-    lines.forEach((line, i) => {
-      out += `<text x="${W / 2}" y="${H / 2 - 20 + s * 0.55 + i * Math.round(s * 0.42)}" font-family="'${FONT_EN}'" font-size="${Math.round(s * 0.3)}" fill="rgba(255,255,255,0.94)" text-anchor="middle" letter-spacing="10" font-weight="bold">${esc(line)}</text>`;
-    });
-  }
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}">
-  <defs><style>${fontFace}</style>
-    <linearGradient id="nbg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="${d1}"/>
-      <stop offset="1" stop-color="${d2}"/>
-    </linearGradient>
-    <radialGradient id="nglow" cx="0.5" cy="0.42" r="0.72">
-      <stop offset="0" stop-color="rgba(255,255,255,0.10)"/>
-      <stop offset="1" stop-color="rgba(255,255,255,0)"/>
-    </radialGradient>
-  </defs>
-  <rect width="${W}" height="${H}" fill="url(#nbg)"/>
-  <rect width="${W}" height="${H}" fill="url(#nglow)"/>
-  ${out}
-</svg>`;
-}
-
-/** 风格5 split 左右分栏 —— 左侧主题纯色标题区 + 右侧海报满幅（v7 新增） */
-function buildSplitSvg(uri, theme, zhName, enName, fontFace) {
-  const base = vivid(theme, 0.58, 0.40);
-  const d1 = hex(shift(base, 30));
-  const d2 = hex(shift(base, -34));
-  const leftW = 780;
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}">
-  <defs><style>${fontFace}</style>
-    <linearGradient id="sbg" x1="0" y1="0" x2="0.9" y2="1">
-      <stop offset="0" stop-color="${d1}"/>
-      <stop offset="1" stop-color="${d2}"/>
-    </linearGradient>
-    <linearGradient id="sfade" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0" stop-color="rgba(0,0,0,0.45)"/>
-      <stop offset="0.28" stop-color="rgba(0,0,0,0.10)"/>
-      <stop offset="1" stop-color="rgba(0,0,0,0)"/>
-    </linearGradient>
-    <filter id="tsh" x="-20%" y="-40%" width="140%" height="200%">
-      <feDropShadow dx="0" dy="8" stdDeviation="14" flood-color="rgba(0,0,0,0.35)"/>
-    </filter>
-  </defs>
-  <rect width="${W}" height="${H}" fill="url(#sbg)"/>
-  ${uri
-      ? `<image x="${leftW}" y="0" width="${W - leftW}" height="${H}" preserveAspectRatio="xMidYMid slice" href="${uri}"/>
-  <rect x="${leftW}" y="0" width="${W - leftW}" height="${H}" fill="url(#sfade)"/>`
-      : `<rect x="${leftW}" y="0" width="${W - leftW}" height="${H}" fill="${hex(shift(base, -52))}"/>`}
-  <rect x="${leftW - 1}" y="0" width="2" height="${H}" fill="rgba(255,255,255,0.18)"/>
-  ${titleBlock(zhName, enName, 104, H / 2 - 24, "#ffffff", "rgba(255,255,255,0.9)", 126)}
-</svg>`;
-}
-
-/** 风格6 film 胶片长条 —— 暗色底 + 倾斜胶片带内嵌海报 + 左上标题（v7 新增） */
-function buildFilmSvg(uris, theme, zhName, enName, fontFace) {
-  const dark = vivid(theme, 0.45, 0.10);
-  const d1 = hex(shift(dark, 16));
-  const d2 = hex(shift(dark, -6));
-
-  // 胶片带：横向远超画布，整体倾斜，带上下打孔
-  const bandH = 560, bandCy = 700, tilt = -3.2;
-  const pw = 330, ph = 470, gap = 26, perH = 26, holeW = 34, holeH = 13, holeGap = 54;
-  const stripCount = 5;
-  const stripW = stripCount * (pw + gap);
-  const startX = -Math.round(stripW / 2) + 120;
-
-  let tiles = "";
-  for (let i = 0; i < stripCount - 1; i++) {
-    const uri = uris[i % Math.max(1, uris.length)] || null;
-    const x = startX + i * (pw + gap);
-    const y = -(ph / 2);
-    if (!uri) continue;
-    tiles += `
-      <rect x="${x - 5}" y="${y - 5}" width="${pw + 10}" height="${ph + 10}" rx="10" fill="rgba(255,255,255,0.10)"/>
-      <image x="${x}" y="${y}" width="${pw}" height="${ph}" preserveAspectRatio="xMidYMid slice" href="${uri}" clip-path="url(#fc${i})"/>
-      <clipPath id="fc${i}"><rect x="${x}" y="${y}" width="${pw}" height="${ph}" rx="6"/></clipPath>`;
-  }
-
-  // 打孔：沿胶片带上下边缘
-  let holes = "";
-  for (let i = 0; i < stripCount * 2 + 4; i++) {
-    const hx = startX - 120 + i * holeGap;
-    holes += `<rect x="${hx}" y="${-(bandH / 2) + 16}" width="${holeW}" height="${holeH}" rx="5" fill="rgba(255,255,255,0.22)"/>`;
-    holes += `<rect x="${hx}" y="${bandH / 2 - 16 - holeH}" width="${holeW}" height="${holeH}" rx="5" fill="rgba(255,255,255,0.22)"/>`;
-  }
-
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}">
-  <defs><style>${fontFace}</style>
-    <linearGradient id="fbg" x1="0" y1="0" x2="0.7" y2="1">
-      <stop offset="0" stop-color="${d1}"/>
-      <stop offset="1" stop-color="${d2}"/>
-    </linearGradient>
-    <radialGradient id="fglow" cx="0.30" cy="0.62" r="0.62">
-      <stop offset="0" stop-color="rgba(255,255,255,0.12)"/>
-      <stop offset="1" stop-color="rgba(255,255,255,0)"/>
-    </radialGradient>
-    <filter id="tsh" x="-20%" y="-40%" width="140%" height="200%">
-      <feDropShadow dx="0" dy="8" stdDeviation="14" flood-color="rgba(0,0,0,0.45)"/>
-    </filter>
-  </defs>
-  <rect width="${W}" height="${H}" fill="url(#fbg)"/>
-  <rect width="${W}" height="${H}" fill="url(#fglow)"/>
-  <g transform="translate(960 ${bandCy}) rotate(${tilt})">
-    <rect x="${-W}" y="${-(bandH / 2)}" width="${W * 2}" height="${bandH}" fill="rgba(255,255,255,0.055)" stroke="rgba(255,255,255,0.10)" stroke-width="2"/>
-    ${holes}
-    ${tiles}
-  </g>
-  ${titleBlock(zhName, enName, 104, 250, "#ffffff", "rgba(255,255,255,0.9)", 138, true)}
-</svg>`;
-}
-
-/** 影片统一风格海报（2:3 竖版，保留能力，主流程未用） */
-async function generateItemPoster(item) {
-  const w = 800, h = 1200;
-  const fontFace = getFontFace();
-  let bgUri = null;
-  if (item.posterPath) {
-    try {
-      const buf = await sharp(item.posterPath).resize(w, h, { fit: "cover", position: "centre" }).modulate({ saturation: 0.6, brightness: 0.92 }).blur(15).jpeg({ quality: 78 }).toBuffer();
-      bgUri = `data:image/jpeg;base64,${buf.toString("base64")}`;
-    } catch (e) {}
-  }
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}">
-  <defs><style>${fontFace}</style></defs>
-  <rect width="${w}" height="${h}" fill="#1b2029"/>
-  ${bgUri ? `<image x="0" y="0" width="${w}" height="${h}" preserveAspectRatio="xMidYMid slice" href="${bgUri}"/>` : ""}
-  <rect x="40" y="40" width="${w - 80}" height="${h - 80}" fill="none" stroke="rgba(255,255,255,0.3)" stroke-width="3" rx="8"/>
-  <text x="${w / 2}" y="${h / 2}" font-family="'${FONT_ZH}'" font-size="84" fill="#fff" font-weight="bold" text-anchor="middle">${esc(item.title)}</text>
-</svg>`;
-  return sharp(Buffer.from(svg)).png().toBuffer();
-}
-
-/* =========================== 导出格式（PNG / JPG / 动态GIF） =========================== */
-
-async function makeAnimatedGif(pngBuffer, opts = {}) {
-  if (!gifenc) return null;
-  try {
-    const frames = Math.max(6, Math.min(24, opts.frames || 12));
-    const delay = opts.delay || 90;
-    const outW = opts.width || 960;
-    const meta = await sharp(pngBuffer).metadata();
-    const outH = Math.round((outW * (meta.height || 1080)) / (meta.width || 1920));
-    const bw = outW * 2, bh = outH * 2;
-    const base = await sharp(pngBuffer).resize(bw, bh, { fit: "cover", position: "centre" }).ensureAlpha().raw().toBuffer();
-    const { GIFEncoder, quantize, applyPalette } = gifenc;
-    const enc = GIFEncoder();
-    for (let i = 0; i < frames; i++) {
-      const t = frames === 1 ? 0 : i / (frames - 1);
-      const scale = 1 + 0.14 * t;
-      const cw = Math.max(2, Math.round(bw / scale)), ch = Math.max(2, Math.round(bh / scale));
-      const drift = Math.round((bw - cw) * (0.5 + 0.25 * Math.sin(t * Math.PI * 2)));
-      const left = Math.max(0, Math.min(bw - cw, drift)), top = Math.max(0, Math.round((bh - ch) / 2));
-      const { data } = await sharp(base, { raw: { width: bw, height: bh, channels: 4 } })
-        .extract({ left, top, width: cw, height: ch }).resize(outW, outH).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
-      const palette = quantize(data, 256);
-      const index = applyPalette(data, palette);
-      enc.writeFrame(index, outW, outH, { palette, delay, repeat: 0 });
-    }
-    enc.finish();
-    return Buffer.from(enc.bytes());
-  } catch (e) { return null; }
-}
-async function encodeCover(pngBuffer, format) {
-  const fmt = normalizeFormat(format);
-  if (fmt === "jpg") return { buffer: await sharp(pngBuffer).jpeg({ quality: 92 }).toBuffer(), ext: "jpg", format: "jpg" };
-  if (fmt === "gif") {
-    const g = await makeAnimatedGif(pngBuffer);
-    if (g) return { buffer: g, ext: "gif", format: "gif" };
-    return { buffer: pngBuffer, ext: "png", format: "png" };
-  }
-  if (fmt === "webp") return { buffer: await sharp(pngBuffer).webp({ quality: 90 }).toBuffer(), ext: "webp", format: "webp" };
-  return { buffer: pngBuffer, ext: "png", format: "png" };
-}
-async function exportCover(pngBuffer, basePathNoExt, format) {
-  const enc = await encodeCover(pngBuffer, format);
-  const p = basePathNoExt.replace(/\.(png|jpe?g|gif|webp)$/i, "") + "." + enc.ext;
-  fs.mkdirSync(path.dirname(p), { recursive: true });
-  fs.writeFileSync(p, enc.buffer);
-  return { path: p, format: enc.format, bytes: enc.buffer.length };
-}
-
-module.exports = {
-  generateLibraryBanner, generateItemPoster, extractThemeColor, resolveFontDir,
-  makeAnimatedGif, encodeCover, exportCover, normalizeFormat, normalizeStyle, FORMATS, STYLES,
+const FORMATS = ['png', 'jpg', 'gif'];
+// 海报位数量同时限制每个库的解码量，横向剧照单独取材。
+const SLOTS = {
+  petals:5, diagonal:1, columns:9, grid:12, cards:3, showcase:5,
+  triptych:3, backdrop:1, center:1, filmstrip:3, mosaic:24, duotone:1,
 };
+const STYLES = Object.keys(SLOTS);
+const BACKGROUNDS = ['blur', 'solid'];
+const resolveFontDir = fonts.fontDir;
+const serifFile = path.join(resolveFontDir(), 'NotoSerifSC-Regular.otf');
+const serifFamily = fonts.readFamilyName(serifFile) || 'Noto Serif SC';
+function normalizeFormat(f) {
+  const ext = String(f).toLowerCase();
+  if (ext==='jpeg') return 'jpg';
+  return FORMATS.includes(ext) || ext==='webp' ? ext : 'png';
+}
+const normalizeBackground = b => b === 'solid' ? 'solid' : 'blur';
+function normalizeStyle(s) {
+  if (s==='film') return 'filmstrip';
+  if (s==='split') return 'diagonal';
+  if (STYLES.includes(s)) return s;
+  return ['wide','minimal','gradient','fullscreen','glass'].includes(s) ? 'backdrop' : 'cards';
+}
+const EN = {电影:'MOVIES', 电视剧:'TV SERIES', 剧集:'TV SERIES', 动漫:'ANIME', 动画:'ANIMATION',
+  纪录片:'DOCUMENTARIES', 综艺:'VARIETY SHOWS', 国产电影:'CHINESE CINEMA', 欧美电影:'WESTERN CINEMA',
+  儿童:'KIDS', 演唱会:'CONCERTS', '4K电影':'4K ULTRA HD', 音乐:'MUSIC', 国漫:'CHINESE ANIMATION', 日漫:'ANIME'};
+const clamp = (x, a, b) => Math.min(b, Math.max(a, x));
+const escape = s => s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+const colour = rgb => '#' + rgb.map(c => clamp(Math.round(c),0,255).toString(16).padStart(2,'0')).join('');
+const mix = (a,b,t) => a.map((v,i) => v + (b[i] - v)*t);
+const uri = b => 'data:image/jpeg;base64,' + b.toString('base64');
+const image = (src,x,y,w,h,attrs='') => `<image x="${x}" y="${y}" width="${w}" height="${h}" preserveAspectRatio="xMidYMid slice" href="${src}" ${attrs}/>`;
+const fill = (c, a=1) => `<rect width="1920" height="1080" fill="${c}" opacity="${a}"/>`;
+
+// 量化色块按面积、饱和度、亮度评分，避开黑边和高光。
+async function extractThemeColor(src) {
+  const bins = new Map();
+  if (src) {
+    const pixels = await sharp(src).resize(48,48).removeAlpha().toColourspace('srgb').raw().toBuffer();
+    for (let i=0; i<pixels.length; i+=3) {
+      const rgb = [pixels[i],pixels[i+1],pixels[i+2]];
+      const high = Math.max(...rgb), low = Math.min(...rgb), sat = high-low;
+      if (high<50 || low>211 || sat<28) continue;
+      const key = rgb.map(n=>n>>5).join('');
+      const bin = bins.get(key) || {sum:[0,0,0], count:0, score:0};
+      bin.score += sat * (1-Math.abs(155-high)*0.004);
+      rgb.forEach((v,j)=>bin.sum[j]+=v); bin.count++; bins.set(key,bin);
+    }
+  }
+  const best = [...bins.values()].sort((a,b)=>b.score-a.score)[0];
+  const [r,g,b] = best ? best.sum.map(v=>Math.round(v/best.count)) : [54,89,145];
+  return {r,g,b};
+}
+
+// 不重复填满格子。先解码较小的副本作指纹，坏图不占用名额。
+async function artwork(items, count, sceneCount) {
+  const posters = [], seen = new Set(), fingerprints = new Set();
+  const scenes = [], seenScenes = new Set(), sceneFingerprints = new Set();
+  for (const item of items) {
+    if (scenes.length<sceneCount && item.backdropPath && !seenScenes.has(item.backdropPath) && seenScenes.size<40) {
+      seenScenes.add(item.backdropPath);
+      try {
+        const m = await sharp(item.backdropPath).metadata();
+        if (m.width/m.height >= 1.24) {
+          const thumb = await sharp(item.backdropPath).rotate().resize(24,14).removeAlpha().raw().toBuffer();
+          const key = thumb.toString('base64');
+          if (!sceneFingerprints.has(key)) {
+            const src=await sharp(item.backdropPath).rotate().resize(W,H,{position:'attention'}).jpeg({quality:93}).toBuffer();
+            scenes.push(src);
+            sceneFingerprints.add(key);
+          }
+        }
+      } catch { /* 继续查找下一张横图 */ }
+    }
+    if (posters.length<count && item.posterPath && !seen.has(item.posterPath) && seen.size<80) {
+      seen.add(item.posterPath);
+      try {
+        const thumb = await sharp(item.posterPath).rotate().resize(12,18).removeAlpha().raw().toBuffer();
+        const id = thumb.toString('base64');
+        if (fingerprints.has(id)) continue;
+        const buf = await sharp(item.posterPath).rotate().resize(720,1080,{position:'attention'}).jpeg({quality:94}).toBuffer();
+        fingerprints.add(id); posters.push(buf);
+      } catch { /* 无法解码的文件不参与排版 */ }
+    }
+    if (scenes.length>=sceneCount && posters.length>=count) break;
+  }
+  return {posters,scenes};
+}
+
+// 文字独立成层。用内置字体的实际墨迹边界测量，避免依赖 NAS 的系统字体。
+async function textBitmap(s, size, maxWidth, serif, sub=false, ink='#ffffff') {
+  const font = serif ? serifFamily : `${sans.family} Bold`;
+  const fontfile = serif ? serifFile : sans.file;
+  const spacing = sub ? 8200 : 1550;
+  const {data,info} = await sharp({text:{text:`<span foreground="${ink}" letter_spacing="${spacing}">${escape(s)}</span>`,
+    font:`${font} ${size}`, fontfile, dpi:72, rgba:true}}).png().toBuffer({resolveWithObject:true});
+  const width = Math.min(maxWidth,info.width);
+  const height = Math.round(info.height*width/info.width);
+  return {input:width===info.width?data:await sharp(data).resize(width,height).png().toBuffer(),width,height};
+}
+function splitTitle(s,limit) {
+  const chars = Array.from(s);
+  const weight = ch => /[\x00-\x7f]/.test(ch) ? 0.6 : 1;
+  const widths = chars.map(weight), total = widths.reduce((a,b)=>a+b,0);
+  if (total<=limit) return [s];
+  let best=Infinity, cut=1, used=0;
+  for (let i=1;i<chars.length;i++) {
+    used+=widths[i-1];
+    const left=chars.slice(0,i).join(''), right=chars.slice(i).join('');
+    let score=Math.abs(total/2-used);
+    if (/\s$/.test(left) || /^(电影|剧集|电视剧|纪录片|精选|合集|动画|动漫)/.test(right)) score-=0.85;
+    if (/[a-z\d]$/i.test(left) && /^[a-z\d]/i.test(right)) score+=3;
+    if (score<best) { best=score; cut=i; }
+  }
+  return [chars.slice(0,cut).join('').trim(),chars.slice(cut).join('').trim()].filter(Boolean);
+}
+// 标题安全区按模板独立定义。文字最终由 Pango 实测，而非按字符数直接裁切。
+const titleBoxes = {
+  petals:   {center:true, cy:167, width:1660, size:155, limit:11, gap:26, sub:44, paper:true},
+  diagonal: {x:142, width:680, size:258, limit:4, gap:48, sub:60},
+  columns:  {x:94, width:575, size:213, limit:4, mark:true},
+  grid:     {x:124, width:655, size:218, limit:4, mark:true},
+  cards:    {x:138, width:738, size:230, limit:5},
+  showcase: {x:98, cy:236, width:1100, size:168, limit:8, gap:32},
+  triptych: {x:102, width:500, size:203, limit:4, gap:38, sub:46},
+  backdrop: {x:119, width:925, size:208, limit:6, bottom:125},
+  center:   {center:true,width:1520,size:240,limit:10,sub:62,gap:54},
+  filmstrip:{x:150, width:445, size:175, limit:3, gap:35, sub:41, paper:true},
+  mosaic:   {x:120, width:1210, size:184, limit:7, bottom:92},
+  duotone:  {x:126, width:740, size:220, limit:5, sub:52},
+};
+async function lettering(name, opts, style, palette) {
+  const title=String(opts.zhName || name).replace(/\s+/g,' ').trim().slice(0,64) || '影视';
+  const subtitle=opts.showEnglish===false ? '' : String(opts.enName || (Object.hasOwn(EN,title)?EN[title]:'')).replace(/\s+/g,' ').trim().slice(0,72);
+  const box=titleBoxes[style];
+  const lines=splitTitle(title,box.limit);
+  const size=lines.length===1 ? box.size : Math.min(box.size, style==='petals'?96:style==='showcase'?137:164);
+  const ink=box.paper?palette.dark:'#ffffff';
+  const pieces=[];
+  for(const line of lines) pieces.push(await textBitmap(line,size,box.width,opts.font==='serif',false,ink));
+  const gap=Math.round(size*.16), extra=box.gap||44;
+  const sub=subtitle && await textBitmap(subtitle,box.sub||50,box.width-(box.mark?35:0),false,true,ink);
+  const height=pieces.reduce((n,p)=>n+p.height,0)+gap*(pieces.length-1)+(sub?extra+sub.height:0);
+  let y=box.bottom ? H-box.bottom-height : Math.round((box.cy||H/2)-height/2);
+  const layers=[];
+  for (const piece of [...pieces,...(sub?[sub]:[])]) {
+    if(piece===sub) y+=extra-gap;
+    let x=box.center ? Math.round((W-piece.width)/2) : box.x;
+    if(piece===sub && box.mark) {
+      layers.push({input:{create:{width:10,height:sub.height+4,channels:4,background:palette.accent}},left:x,top:y-2});
+      x+=35;
+    }
+    layers.push({input:piece.input,left:x,top:y});
+    y+=piece.height+gap;
+  }
+  return sharp({create:{width:W,height:H,channels:4,background:'#00000000'}}).composite(layers).png().toBuffer();
+}
+function card(src,id,x,y,w,angle,dim=0,shadow=true,ratio=1.5) {
+  const h=w*ratio, rect=`x="${-w/2}" y="${-h/2}" width="${w}" height="${h}" rx="${w*.063}"`;
+  return `<g transform="translate(${x} ${y}) rotate(${angle})">
+    <clipPath id="c${id}"><rect ${rect}/></clipPath>
+    ${shadow?`<rect ${rect} fill="#100f16" opacity=".55" filter="url(#shadow)"/>`:''}
+    ${image(src,-w/2,-h/2,w,h,`clip-path="url(#c${id})"`)}
+    <rect ${rect} fill="black" fill-opacity="${dim}" stroke="white" stroke-opacity=".32" stroke-width="2"/></g>`;
+}
+function stack(p) {
+  // 第一张永远正放，后层对称旋出，避免标题斜切进卡面。
+  let out='';
+  if(p[2]) out+=card(p[2],2,1501,547,526,15,.34);
+  if(p[1]) out+=card(p[1],1,1268,547,526,-14,.18);
+  return out+card(p[0],0,1380,540,564,0,0,true,1.42);
+}
+function petals(p) {
+  const n=p.length;
+  const slots=[
+    [[960,750,548,0]],
+    [[736,815,545,-11],[1184,815,545,11]],
+    [[960,794,578,0],[543,893,542,-19],[1377,893,542,19]],
+    [[782,808,548,-5],[1138,808,548,5],[420,963,516,-23],[1500,963,516,23]],
+    [[960,783,573,0],[622,876,538,-13],[1298,876,538,13],[320,1032,505,-26],[1600,1032,505,26]],
+  ][n-1];
+  return slots.map(([x,y,w,rot],i)=>card(p[i],i,x,y,w,rot,i*.034)).reverse().join('');
+}
+function wall(p,upright) {
+  const cols=p.length>=(upright?6:9) ? 3 : 2;
+  const rows=Math.floor(p.length/cols);
+  const w=upright?(cols===2?588:404):rows===4?345:rows===3?370:448;
+  const gap=upright?5:21;
+  const cx=upright ? 750+(cols*(w+gap)-gap)/2 : 1512;
+  const cells=Array.from({length:rows*cols},(_,i)=>[
+    (i%cols-(cols-1)/2)*(w+gap),
+    (Math.floor(i/cols)-(rows-1)/2)*(w*1.5+gap),
+  ]);
+  // 保证最新素材出现在画面中央，边缘允许自然出血。
+  cells.sort((a,b)=>Math.hypot(...a)-Math.hypot(...b));
+  let out=`<g transform="translate(${cx} 540) rotate(${upright?0:14})">`;
+  for(const [i,[x,y]] of cells.entries()) {
+    out+=upright?image(p[i],x-w/2,y-w*.75,w,w*1.5):card(p[i],i,x,y,w,0,Math.abs(y)*.00016,false);
+  }
+  return out+'</g>';
+}
+function mosaic(p) {
+  const cols=p.length>=24?8:p.length>=18?6:p.length>=12?6:p.length>=10?5:4;
+  const rows=p.length>=18?3:2;
+  const w=W/cols, h=H/rows;
+  let out='';
+  for(let i=0;i<cols*rows;i++) out+=image(p[i],i%cols*w,Math.floor(i/cols)*h,w+1,h+1);
+  return out+fill('url(#bottom)')+fill('url(#soft)');
+}
+function ticket(p,{paper,dark,accent}) {
+  const notch=`M100 128H622a34 34 0 0 0 68 0H1820Q1860 128 1860 168V912Q1860 952 1820 952H690a34 34 0 0 0 -68 0H100Q60 952 60 912V168Q60 128 100 128Z`;
+  let out=`<path d="${notch}" fill="${dark}" filter="url(#shadow)"/><path d="${notch}" fill="${paper}"/>
+    <path d="M656 180V900" stroke="${dark}" stroke-opacity=".4" stroke-dasharray="12 14" stroke-width="4"/>
+    <rect x="704" y="200" width="1110" height="680" rx="17" fill="${dark}"/>
+    <path d="M150 274H563M150 793H563" stroke="${dark}" stroke-opacity=".35" stroke-width="3"/>
+    <circle cx="164" cy="223" r="17" fill="${accent}"/>`;
+  for(let i=0;i<25;i++) for(const y of [222,841]) out+=`<rect x="${727+i*43.5}" y="${y}" width="21" height="17" rx="3" fill="${paper}" opacity=".85"/>`;
+  for(let x=149;x<563;x+=9) out+=`<rect x="${x}" y="836" width="${1+(x*13)%7}" height="46" fill="${dark}"/>`;
+  const w=(1078-10*(p.length-1))/p.length;
+  return out+p.map((u,i)=>image(u,720+i*(w+10),262,w,556)).join('');
+}
+function ribbon(p) {
+  const w=336,gap=25,start=(W-(p.length*w+(p.length-1)*gap))/2;
+  return p.map((s,i)=>card(s,i,start+w/2+i*(w+gap),765,w,0,0,true,1.48)).join('');
+}
+function triptych(scenes,posters,dark) {
+  // 三幕横幅取不同影片的剧照；只有竖版海报时改用并列分镜，避免截断人物。
+  if(scenes.length>=3) {
+    return scenes.map((src,i)=>image(uri(src),638,366*i,1282,348)).join('')+fill('url(#soft)',.78);
+  }
+  return posters.slice(0,3).map((src,i)=>image(src,735+i*400,0,386,H)).join('')+
+    fill('url(#soft)',.69)+fill(dark,.06);
+}
+function makePalette(rgb,style,manual) {
+  // 自动模式保留海报色，同时给不同版式一个独立的色彩基调；手选颜色不偏色。
+  const tones={petals:[244,149,139],diagonal:[86,48,140],columns:[154,109,38],grid:[27,85,91],
+    cards:[111,59,135],showcase:[36,44,55],triptych:[28,53,79],center:[7,129,135],duotone:[62,75,178]};
+  if(!manual && tones[style]) rgb=mix(rgb,tones[style],.62);
+  const dark=colour(mix(rgb,[7,11,22],.79));
+  const light=colour(mix(rgb,[238,246,255],.37));
+  const paper=colour(mix(rgb,[255,249,236],.87));
+  const accent=manual?light:style==='filmstrip'?'#d85c37':'#aaf4ce';
+  const opposite=manual?mix(rgb,[246,234,254],.52):[106,201,202];
+  const secondary=colour(opposite);
+  const hue=colour(rgb);
+  return {dark,light,paper,accent,secondary,hue};
+}
+function definitions({dark,light,paper,secondary,hue}) {
+  return `<defs>
+    <linearGradient id="base" x2="1" y2=".5"><stop stop-color="${dark}"/><stop offset="1" stop-color="${hue}"/></linearGradient>
+    <linearGradient id="pearl" x2="1" y2=".7"><stop stop-color="${light}"/><stop offset=".49" stop-color="${paper}"/><stop offset="1" stop-color="${secondary}"/></linearGradient>
+    <radialGradient id="glow" cx=".73" cy=".34" r=".69"><stop stop-color="${light}" stop-opacity=".76"/><stop offset="1" stop-color="${light}" stop-opacity="0"/></radialGradient>
+    <linearGradient id="left"><stop stop-color="${dark}"/><stop offset=".31" stop-color="${dark}" stop-opacity=".84"/><stop offset=".77" stop-color="${dark}" stop-opacity=".03"/></linearGradient>
+    <linearGradient id="soft"><stop stop-color="${dark}" stop-opacity=".85"/><stop offset=".72" stop-color="${dark}" stop-opacity="0"/></linearGradient>
+    <linearGradient id="bottom" x2="0" y2="1"><stop offset=".17" stop-color="${dark}" stop-opacity="0"/><stop offset="1" stop-color="#050812" stop-opacity=".96"/></linearGradient>
+    <filter id="shadow" x="-45%" y="-35%" width="190%" height="200%"><feGaussianBlur stdDeviation="28"/><feOffset dy="24"/></filter>
+  </defs>`;
+}
+async function compose(lib,opts) {
+  let style=normalizeStyle(opts.style);
+  const {posters,scenes}=await artwork(lib.items,SLOTS[style],style==='triptych'?3:1);
+  const wide=scenes[0], src=wide||posters[0];
+  if (!posters.length && !['center','backdrop','duotone','diagonal','triptych'].includes(style)) style=wide?'backdrop':'center';
+  if (style==='mosaic' && posters.length<8) style='grid';
+  if (style==='filmstrip' && posters.length===1) style='cards';
+  if (['grid','columns'].includes(style) && posters.length<4) style='cards';
+  if (style==='showcase' && posters.length<2) style=wide?'backdrop':'cards';
+  if (style==='triptych' && scenes.length<3 && posters.length<3) style=wide?'backdrop':'cards';
+  if (!src) style='center';
+  const manual=/^#[0-9a-f]{6}$/i.test(opts.color);
+  const {r,g,b}=await extractThemeColor(src);
+  const rgb=manual ? opts.color.slice(1).match(/../g).map(s=>parseInt(s,16)) : [r,g,b];
+  const palette=makePalette(rgb,style,manual);
+  const {dark,light,hue}=palette;
+  const p=posters.map(uri);
+  let layers=fill('url(#base)');
+  if(['backdrop','duotone','showcase','diagonal'].includes(style)) {
+    const width=wide||style==='showcase'?W:1150;
+    let hero=sharp(src).resize(width,H,{position:'attention'});
+    if(style==='duotone') hero=hero.tint(light).linear(1.16,-21);
+    layers+=image(uri(await hero.jpeg({quality:94}).toBuffer()),W-width,0,width,H);
+    if(style==='diagonal') {
+      layers+=`<path d="M0 0H1130L856 1080H0Z" fill="${light}" opacity=".8"/>
+        <path d="M0 0H1106L832 1080H0Z" fill="url(#base)"/><path d="M0 0H1106L832 1080H0Z" fill="${dark}" opacity=".32"/>`;
+    } else {
+      if(!wide && width<W) layers+=`<rect x="${W-width-1}" width="${width+1}" height="1080" fill="url(#left)"/>`;
+      if(style==='showcase') layers+=fill('url(#soft)')+fill('url(#bottom)')+fill(dark,.15)+ribbon(p);
+      if(style==='backdrop') layers+=fill('url(#soft)',.75)+fill('url(#bottom)');
+      if(style==='duotone') layers+=fill(hue,.18)+fill('url(#left)')+fill('url(#bottom)',.25);
+    }
+  } else if(style==='triptych') layers+=triptych(scenes,p,dark);
+  else if(style==='mosaic') layers+=mosaic(p);
+  else {
+    if(src && normalizeBackground(opts.background)==='blur') {
+      const sigma=clamp(Number(opts.blur)||26,8,64);
+      const bg=await sharp(wide||posters[1]||src).resize(960,540).blur(sigma/2).modulate({brightness:.84,saturation:1.13}).jpeg().toBuffer();
+      layers+=image(uri(bg),0,0,W,H,'opacity=".62"');
+    }
+    layers+=fill('url(#glow)');
+    if(style==='petals') layers+=fill('url(#pearl)',.89)+petals(p);
+    if(style==='center') layers+=fill(hue,.56)+fill(dark,.29)+`<rect x="62" y="62" width="1796" height="956" rx="6" fill="none" stroke="white" stroke-opacity=".38" stroke-width="3"/>`;
+    if(style==='filmstrip') layers+=ticket(p,palette);
+    if(style==='cards') layers+=fill('url(#left)')+stack(p);
+    if(style==='grid') layers+=fill('url(#left)')+wall(p,false);
+    if(style==='columns') layers+=fill('url(#soft)')+wall(p,true);
+  }
+  const svg=`<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}">${definitions(palette)}${layers}</svg>`;
+  return {art:await sharp(Buffer.from(svg)).png().toBuffer(),title:await lettering(lib.name,opts,style,palette),style};
+}
+async function generateLibraryBanner(lib,opts={}) {
+  const {art,title}=await compose(lib,opts);
+  return sharp(art).composite([{input:title}]).png().toBuffer();
+}
+async function makeAnimatedGif(art,opts={}) {
+  const width=opts.width||960, height=Math.round(width*H/W), frames=opts.frames||24;
+  const enc=GIFEncoder();
+  const title=opts.title && await sharp(opts.title).resize(width,height).png().toBuffer();
+  const base=await sharp(art).resize(W,H).ensureAlpha().raw().toBuffer();
+  for(let i=0;i<frames;i++) {
+    const zoom=1+.022*(1-Math.cos(2*Math.PI*i/frames));
+    const w=Math.round(W/zoom), h=Math.round(H/zoom);
+    const frame=sharp(base,{raw:{width:W,height:H,channels:4}}).extract({left:(W-w)>>1,top:(H-h)>>1,width:w,height:h}).resize(width,height);
+    if(title) frame.composite([{input:title}]);
+    const data=await frame.raw().toBuffer();
+    const palette=quantize(data,256);
+    enc.writeFrame(applyPalette(data,palette),width,height,{palette,delay:Math.round(4000/frames),repeat:0});
+  }
+  enc.finish(); return Buffer.from(enc.bytes());
+}
+async function encodeCover(png,format) {
+  const ext=normalizeFormat(format);
+  const buffer=ext==='gif'?await makeAnimatedGif(png):ext==='png'?png:await sharp(png).toFormat(ext==='jpg'?'jpeg':ext,{quality:93}).toBuffer();
+  return {buffer,ext,format:ext};
+}
+async function renderCover(lib,opts={},format='png') {
+  const {art,title,style}=await compose(lib,opts);
+  const encoded=format==='gif'?{buffer:await makeAnimatedGif(art,{title}),ext:'gif',format:'gif'}:
+    await encodeCover(await sharp(art).composite([{input:title}]).png().toBuffer(),format);
+  return {...encoded,style,width:format==='gif'?960:W,height:format==='gif'?540:H};
+}
+module.exports={generateLibraryBanner,renderCover,extractThemeColor,resolveFontDir,makeAnimatedGif,encodeCover,normalizeFormat,normalizeStyle,normalizeBackground,FORMATS,STYLES,BACKGROUNDS};

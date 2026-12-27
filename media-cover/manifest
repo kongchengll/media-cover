@@ -1,7 +1,7 @@
 appname=media-cover
-version=1.2.1
+version=1.3.1
 display_name=影视封面套件
-desc=自动生成并写入飞牛影视媒体库封面（1920x1080）。六种封面风格：海报叠放 / 全屏海报 / 海报墙 / 居中标题 / 左右分栏 / 胶片长条；影片海报按入库时间从最近降序选取；支持 PNG/JPG/动态GIF 上传与自选保存目录。
+desc=预览、生成和应用飞牛影视媒体库封面。支持十二种自适应排版、多选与全部生成、独立库设置、智能取色及定时任务，导出 PNG、JPG 或动态 GIF。
 source=thirdparty
 platform=x86
 maintainer=media-cover
@@ -14,4 +14,4 @@ desktop_applaunchname=media-cover.main
 ctl_stop=true
 checkport=false
 install_dep_apps=nodejs_v22:python312
-changelog=1.2.1：封面字体改为开源 Noto Sans SC（SIL OFL 1.1），可自由分发；其余功能同 1.2.0（六种风格 / 定时与入库自动更新 / 历史记录 / 10 秒倒计时确认）。
+changelog=1.3.1：修复最低系统版本误设导致 fnOS 1.2.x 无法安装的问题，保留十二种封面模板和批量生成功能。

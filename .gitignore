@@ -24,3 +24,9 @@ backend/fonts/yasong.ttf
 Thumbs.db
 .idea/
 .vscode/
+
+*.fpk
+*.tmp
+.env*
+.tmp-samples/
+release/
