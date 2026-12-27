@@ -16,7 +16,7 @@ const path = require("path");
 
 const VIDEO_EXT = [
   ".mp4", ".mkv", ".avi", ".mov", ".wmv", ".flv", ".ts", ".m4v",
-  ".rmvb", ".rm", ".mpeg", ".mpg", ".m2ts", ".iso", ".bdmv", ".ogg",
+  ".rmvb", ".rm", ".mpeg", ".mpg", ".m2ts", ".iso", ".bdmv", ".ogg", ".strm",
 ];
 
 function isVideo(file) {
@@ -172,7 +172,24 @@ function scanLibrary(root) {
   return { name: path.basename(root), path: root, items };
 }
 
+// 各目录独立扫描，统一按入库时间排序。STRM 仅按文件名匹配本地图片，不打开链接。
+function scanSources(paths, name) {
+  const items=[], unavailable=[], seen=new Set();
+  for (const root of paths) {
+    try {
+      const real=fs.realpathSync(root);
+      if (seen.has(real)) continue;
+      seen.add(real);
+      const lib=scanLibrary(root);
+      if(lib) for (const item of lib.items) items.push(item);
+    } catch { unavailable.push(root); }
+  }
+  items.sort((a,b)=>b.addedTime-a.addedTime);
+  return {path:paths[0], paths, name:name || path.basename(paths[0]), items, unavailable};
+}
+
 module.exports = {
+  scanSources,
   isVideo,
   VIDEO_EXT,
   scanLibrary,

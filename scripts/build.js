@@ -31,6 +31,8 @@ const offline = process.argv.includes("--offline");
 // 套件版本和 fnOS 兼容基线独立维护，防止发版时误改系统要求。
 const manifest = fs.readFileSync(path.join(packDir, "manifest"), "utf8");
 const appVersion = require("../backend/package.json").version;
+const html = fs.readFileSync(path.join(frontendDir,'index.html'),'utf8');
+if (!html.includes(`src="js/app.js?v=${appVersion}"`)) throw new Error('前端版本与服务版本不一致');
 if (manifest.match(/^version\s*=\s*(\S+)/m)?.[1] !== appVersion) {
   throw new Error("套件版本与 backend/package.json 不一致");
 }
@@ -121,7 +123,7 @@ if (offline) {
   run("npm install --omit=dev --no-audit --no-fund", packServerDir);
 }
 // 注意：Playwright Chromium 浏览器不在 Windows 构建机预下载（会得到 win 版二进制），
-// 由飞牛 install_callback 在设备上安装时自动下载 Linux 版 chromium。
+// 套件安装阶段不联网，首次使用网页登录时由管理员选择是否下载浏览器。
 
 fs.mkdirSync(path.join(packDir, "wizard"), {recursive:true});
 // 4. fnpack build

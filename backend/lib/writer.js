@@ -7,7 +7,7 @@
  *     之前写成 img/{xx}/{yy}/xxx.webp 多了 img/ 前缀，影视解析成 .../img/img/... 找不到 → 媒体库墙灰块。
  *  2) 媒体库「自定义封面」文件名用 upload_poster_<hash>.webp（刮削海报才是 poster-<hash>.webp）。
  *  3) 封面文件实际落盘位置：/{metaDir}/img/{xx}/{yy}/{文件名}。
- *  4) poster_type：0=单图（Single）。
+ *  4) 保留原始 poster_type。通过影视网页选择和核验「自定义」。
  *
  * 上传格式：由调用方按用户所选格式编码（png/jpg/gif）后传入，文件名与 DB 路径同步使用该扩展名。
  */
@@ -125,7 +125,7 @@ try:
         raise ValueError("NO_MDB")
     sample = row[0] or next((r[0] for r in cur.execute("SELECT posters FROM item WHERE type='MediaDB' AND posters IS NOT NULL AND posters!='' LIMIT 1")), '')
     val = json.dumps([rel]) if sample.strip().startswith('[') else rel
-    changes = {"posters":val, "poster_width":int(sys.argv[4]), "poster_height":int(sys.argv[5]), "poster_type":0}
+    changes = {"posters":val, "poster_width":int(sys.argv[4]), "poster_height":int(sys.argv[5])}
     keys = [k for k in changes if k in cols]
     cur.execute("UPDATE item SET " + ",".join(k+"=?" for k in keys) + " WHERE guid=? AND type='MediaDB'", [changes[k] for k in keys]+[guid])
     if cur.rowcount != 1 or cur.execute("SELECT posters FROM item WHERE guid=? AND type='MediaDB'",(guid,)).fetchone() != (val,):

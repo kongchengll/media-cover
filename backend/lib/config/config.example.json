@@ -6,6 +6,7 @@
   "autoWrite": false,
   "libraryOptions": {},
   "mediaNames": {},
+  "mediaSources": {},
   "mediaWebUrl": "http://localhost:8005",
   "cron": "0 1 * * *",
   "mediaDirs": [],

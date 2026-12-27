@@ -15,10 +15,7 @@
 const fs = require("fs");
 const path = require("path");
 
-const VIDEO_EXT = [
-  ".mp4", ".mkv", ".avi", ".mov", ".wmv", ".flv", ".ts", ".m4v",
-  ".rmvb", ".rm", ".mpeg", ".mpg", ".m2ts", ".iso", ".bdmv", ".ogg",
-];
+const {VIDEO_EXT} = require('./scanner');
 
 const state = {
   timer: null,

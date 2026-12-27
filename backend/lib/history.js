@@ -59,6 +59,7 @@ function add(result) {
     libraries: result.libraries || 0,
     banners: result.banners || 0,
     updates: result.updates || 0,
+    pending: result.pending || 0,
     errorCount: errors.length,
     errorSample: errors.slice(0, 3).map((s) => String(s).slice(0, 200)),
     durationMs: Math.max(0, finished - started),

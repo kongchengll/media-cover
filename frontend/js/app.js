@@ -3,6 +3,12 @@
   const $ = id=>document.getElementById(id);
   const $$ = sel=>[...document.querySelectorAll(sel)];
   const base=(location.pathname.match(/^\/app\/[^/]+/)?.[0]||'')+'/api/';
+  const pageVersion=new URL(document.currentScript.src).searchParams.get('v');
+  function checkVersion(version) {
+    const warning=$('versionWarning');
+    warning.hidden=version===pageVersion;
+    warning.textContent=warning.hidden?'':`页面 v${pageVersion} 与运行中的服务${version?' v'+version:''} 版本不一致，请在应用中心停止并重新启动套件，然后刷新页面。`;
+  }
   const styles={
     petals:'柔彩扇形',diagonal:'斜切主视觉',columns:'直列海报墙',grid:'倾斜海报墙',cards:'圆角叠卡',showcase:'横幅海报列',
     triptych:'三幕剧照',backdrop:'沉浸影院',center:'柔雾居中',filmstrip:'胶片票根',mosaic:'满屏拼贴',duotone:'双色光影',
@@ -10,14 +16,49 @@
   const defaults={style:'petals',background:'blur',blur:26,font:'sans',showEnglish:true,color:''};
   let cfg, scope='', demo={}, dirty=false, busy=false, passwordSaved=false, passwordChanged=false, saving=false;
   let revision=0, toastTimer, previewTimer, rendering=false, pending=false, currentUrl, currentFormat;
-  const dirs=()=>[...new Set($('mediaDirs').value.split(/\r?\n/).map(x=>x.trim()).filter(Boolean))];
-  const label=root=>cfg.mediaNames[root]||root.split(/[\\/]/).filter(Boolean).pop();
+  // 同名行合为一个库。未带库名的普通路径保持旧版的一行一库行为。
+  let lastDirectoryText,parsedGroups;
+  function readGroups(strict=false) {
+    const text=$('mediaDirs').value;
+    if(!strict && lastDirectoryText===text) return parsedGroups;
+    const groups=new Map(),owners=new Map();
+    for (const raw of text.split(/\r?\n/)) {
+      const line=raw.trim();if(!line) continue;
+      const named=/^(.+?)\s+\|\s+(.+)$/.exec(line);
+      const name=named?.[1].trim() || '', dir=(named?.[2]||line).trim();
+      if(strict && !/^(?:\/|[A-Za-z]:[\\/]|\\\\)/.test(dir)) throw new Error(`请核对「${name||dir}」的 NAS 绝对路径`);
+      const key=name?'library:'+name:'path:'+dir;
+      if(owners.has(dir)) {
+        if(strict && owners.get(dir)!==key) throw new Error('同一目录不能重复分配给不同媒体库');
+        continue;
+      }
+      owners.set(dir,key);
+      if(!groups.has(key)) groups.set(key,{name,paths:[]});
+      groups.get(key).paths.push(dir);
+    }
+    lastDirectoryText=text;parsedGroups=[...groups.values()];
+    return parsedGroups;
+  }
+  function showGroups(groups) {
+    $('mediaDirs').value=groups.flatMap(({name,paths})=>paths.map(p=>name?`${name} | ${p}`:p)).join('\n');
+  }
+  function directoryConfig() {
+    const groups=readGroups(true);
+    return {
+      mediaDirs:groups.map(g=>g.paths[0]),
+      mediaNames:Object.fromEntries(groups.filter(g=>g.name).map(g=>[g.paths[0],g.name])),
+      mediaSources:Object.fromEntries(groups.filter(g=>g.paths.length>1).map(g=>[g.paths[0],g.paths])),
+    };
+  }
+  const dirs=()=>readGroups().map(g=>g.paths[0]);
+  const groupFor=root=>readGroups().find(g=>g.paths[0]===root);
+  const label=root=>groupFor(root)?.name||root.split(/[\\/]/).filter(Boolean).pop();
   function notify(s) {
     $('toast').textContent=s; $('toast').classList.add('show');clearTimeout(toastTimer);
     toastTimer=setTimeout(()=>$('toast').classList.remove('show'),3200);
   }
-  async function api(endpoint,data) {
-    const r=await fetch(base+endpoint,data===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});
+  async function api(endpoint,data,signal) {
+    const r=await fetch(base+endpoint,data===undefined?{}:{signal,method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});
     if(endpoint==='preview' && r.ok) return r;
     const json=await r.json();
     if(!json.ok) throw new Error(json.error||'请求失败');
@@ -53,7 +94,7 @@
     $('scope').value=scope;updateButtons();
   }
   function values() {
-    const legacy=cfg.titleConfig?.[scope.split(/[\\/]/).pop()]||[];
+    const legacy=cfg.titleConfig?.[label(scope)]||cfg.titleConfig?.[scope.split(/[\\/]/).pop()]||[];
     return { ...defaults,...Object.fromEntries(Object.keys(defaults).map(k=>[k,cfg[k]??defaults[k]])),
       ...(scope?{zhName:legacy[0]||'',enName:legacy[1]||'',...cfg.libraryOptions[scope]}:demo) };
   }
@@ -104,7 +145,10 @@
   for(const id of ['font','background','format']) {
     for(const b of $$('#'+id+' button')) b.onclick=()=>{
       if(!cfg) return;
-      if(id==='format') {cfg.outputFormat=b.dataset.value;changed();paint();preview();}
+      if(id==='format') {
+        cfg.outputFormat=b.dataset.value;
+        changed();paint();preview();
+      }
       else set(id,b.dataset.value);
     };
   }
@@ -127,8 +171,9 @@
     changed();paint();preview();
   };
   // 只允许一个渲染在途；快速拖动时只拿最终值，旧响应不覆盖新选择。
-  let generation=0,forceRefresh=false;
+  let generation=0,forceRefresh=false,previewRequest;
   function preview(delay=40,force=false) {
+    previewRequest?.abort();
     generation++;forceRefresh ||= force;pending=false;
     clearTimeout(previewTimer);$('previewError').hidden=true;$('stage').classList.add('busy');
     $('download').disabled=true;$('stage').disabled=true;$('appliedStyle').textContent='';
@@ -140,7 +185,9 @@
     const refresh=forceRefresh;forceRefresh=false;rendering=true;pending=false;
     if(scope && !options.zhName) options.zhName=label(scope);
     try {
-      const res=await api('preview',{root:scope,options,format,refresh});
+      const group=groupFor(scope);
+      previewRequest=new AbortController();
+      const res=await api('preview',{root:scope,sources:group?.paths,libraryName:group?.name,options,format,refresh},previewRequest.signal);
       const blob=await res.blob();if(ticket!==generation) return;
       const url=URL.createObjectURL(blob);const img=new Image();img.src=url;
       await img.decode();
@@ -186,22 +233,82 @@
     const prev=btn.textContent;btn.disabled=true;btn.textContent=title;
     try {await fn();} catch(e) {notify(e.message);} finally {btn.disabled=false;btn.textContent=prev;}
   }
+  function applyRepairs(repaired) {
+    if (!repaired?.length) return;
+    const groups=readGroups().map(group=>{
+      const old=group.paths[0], fix=repaired.find(item=>item.old===old);
+      if(!fix) return group;
+      if(scope===old) scope=fix.paths[0];
+      if(cfg.libraryOptions[old]) {
+        cfg.libraryOptions[fix.paths[0]]=cfg.libraryOptions[old];
+        delete cfg.libraryOptions[old];
+      }
+      return fix;
+    });
+    showGroups(groups);syncScope();
+  }
   async function scan() {
-    const roots=dirs();if(!roots.length) throw new Error('请先添加目录');
-    const {libraries}=await api('scan',{mediaDirs:roots});$('found').replaceChildren();
+    if(!dirs().length) throw new Error('请先添加目录');
+    const stamp=revision;
+    const {libraries,repaired}=await api('scan',directoryConfig());
+    if(stamp!==revision) return;
+    if(repaired?.length) {applyRepairs(repaired);changed();}
+    const roots=dirs();$('found').replaceChildren();
     for(const root of roots) {
       const lib=libraries.find(l=>l.path===root);const b=document.createElement('button');
       b.textContent=label(root);const span=document.createElement('span');
-      span.textContent=lib?`${lib.itemCount} 项 · ${lib.posterCount} 张海报`:'未找到影片';
-      b.append(span);b.disabled=!lib;b.onclick=()=>{scope=root;page('studio');};$('found').append(b);
+      const paths=groupFor(root)?.paths||[root];b.title=paths.join('\n');
+      const missing=lib?.unavailable?.length||0;
+      const count=paths.length>1?`${paths.length} 个目录 · `:'';
+      span.textContent=lib?.needsRepair?'请重新登录并读取':lib?.itemCount?`${count}${lib.itemCount} 项 · ${missing?missing+' 个不可访问':lib.posterCount+' 张海报'}`:missing?'目录不可访问':'未找到影片';
+      b.append(span);b.disabled=!lib?.itemCount;b.onclick=()=>{scope=root;page('studio');};$('found').append(b);
     }
   }
   $('scan').onclick=()=>working($('scan'),'扫描中',scan);
   $('discover').onclick=()=>working($('discover'),'读取中',async()=>{
-    const auth=account();const r=await api('testauth',{...auth,apiBase:auth.mediaWebUrl});
-    if(!r.libraryPaths.length) throw new Error('未读取到媒体库路径');
-    $('mediaDirs').value=[...new Set([...dirs(),...r.libraryPaths])].join('\n');
-    Object.assign(cfg.mediaNames,r.mediaNames);changed();syncScope();await scan();
+    const auth=account();
+    const login=()=>api('testauth',{...auth,apiBase:auth.mediaWebUrl});
+    let r=await login();
+    if(r.needBrowser) {
+      const prompt=$('browserPrompt');prompt.returnValue='';prompt.showModal();
+      await new Promise(resolve=>prompt.addEventListener('close',resolve,{once:true}));
+      if(prompt.returnValue!=='download') return;
+      $('discover').textContent='下载中…';
+      let task=await api('browser',{confirm:true});
+      while(task.state==='downloading') {
+        await new Promise(resolve=>setTimeout(resolve,2000));
+        task=await api('browser');
+      }
+      if(task.state==='timeout') throw new Error('浏览器下载超时，可重试或手动填写目录');
+      if(task.state!=='ready') throw new Error('下载失败，请查看 browser-install.log 或手动填写目录');
+      if(JSON.stringify(auth)!==JSON.stringify(account())) throw new Error('连接设置已更改，请重新登录');
+      $('discover').textContent='读取中';r=await login();
+      if(r.needBrowser) throw new Error('未找到浏览器，请检查 browser-install.log');
+    }
+    if(!r.groups?.length) throw new Error('未读取到媒体库路径');
+    const previous=readGroups(),incoming=r.groups.map(g=>({name:g.name,paths:[...g.paths,...g.unresolved]}));
+    const fresh=new Set(incoming.flatMap(g=>g.paths));
+    const keep=[];
+    for (const group of previous) {
+      const old=group.paths[0];
+      const replacement=incoming.find(g=>g.name===group.name);
+      if(replacement) {
+        const root=replacement.paths[0];
+        if(cfg.libraryOptions[old] && !cfg.libraryOptions[root]) cfg.libraryOptions[root]=cfg.libraryOptions[old];
+        continue;
+      }
+      if(!group.name && old.includes('/团队文件/') && incoming.some(g=>g.paths.some(p=>p.endsWith(old.split('/团队文件/')[0])))) continue;
+      const paths=group.paths.filter(p=>!fresh.has(p));
+      if(paths.length) keep.push({...group,paths});
+    }
+    showGroups([...keep,...incoming]);changed();syncScope();$('found').replaceChildren();
+    const unresolved=r.groups.flatMap(g=>g.unresolved);
+    if(unresolved.length) {
+      const area=$('mediaDirs'), start=area.value.indexOf(unresolved[0]);
+      area.focus();area.setSelectionRange(start,start+unresolved[0].length);
+      throw new Error(`${unresolved.length} 个目录未定位，请改为 NAS 真实绝对路径`);
+    }
+    await scan();
   });
   async function save(silent=false) {
     if(!cfg||saving) return false;
@@ -209,18 +316,20 @@
     saving=true;$('save').disabled=true;updateButtons();
     try {
       const [h,m]=$('time').value.split(':');
-      const patch={...account(),mediaDirs:dirs(),previewTitles:demo,mediaNames:cfg.mediaNames,libraryOptions:cfg.libraryOptions,
+      const patch={...account(),...directoryConfig(),previewTitles:demo,libraryOptions:cfg.libraryOptions,
         ...Object.fromEntries(Object.keys(defaults).map(k=>[k,cfg[k]])),outputFormat:cfg.outputFormat,outputDir:$('outputDir').value.trim(),
         watchEnabled:$('watchEnabled').checked,watchIntervalMin:Number($('watchIntervalMin').value),
         enabled:$('enabled').checked,cron:$('period').value==='daily'?`${+m} ${+h} * * *`:$('cron').value.trim(),autoWrite:$('autoWrite').checked};
       if(!patch.cron) throw new Error('请填写定时时间');
-      await api('config',patch);
+      const saved=await api('config',patch);
       if(passwordChanged) passwordSaved=!!patch.mediaPass;
       else if(cfg.mediaWebUrl!==patch.mediaWebUrl) passwordSaved=false;
       cfg.mediaWebUrl=patch.mediaWebUrl;
       if(stamp!==revision) {notify('还有未保存的更改');return false;}
+      applyRepairs(saved.repaired);
       passwordChanged=false;$('mediaPass').value='';passPlaceholder();dirty=false;
       $('save').classList.remove('dirty');syncScope();
+      if(silent && saved.repaired?.length) {notify('已拆分目录，请核对后重新选择媒体库');return false;}
       if(!silent) notify('已保存');return true;
     } catch(e) {notify(e.message);return false;}
     finally {saving=false;$('save').disabled=!dirty;updateButtons();}
@@ -256,7 +365,7 @@
     list.replaceChildren();
     for(const root of roots) {
       const name=label(root);
-      if(query && !`${name} ${root}`.toLowerCase().includes(query)) continue;
+      if(query && !`${name} ${groupFor(root).paths.join(' ')}`.toLowerCase().includes(query)) continue;
       const row=document.createElement('label'), check=document.createElement('input');
       const text=document.createElement('span'), tag=document.createElement('small');
       const style=uniform||effectiveStyle(root);
@@ -265,7 +374,7 @@
         if(check.checked) pendingSelection.add(root);else pendingSelection.delete(root);
         selectionCount();
       };
-      text.textContent=name;row.title=root;
+      text.textContent=name;row.title=groupFor(root).paths.join('\n');
       if(names.indexOf(name)!==names.lastIndexOf(name)) {
         const path=document.createElement('small');path.textContent=root;text.append(path);
       }
@@ -281,8 +390,8 @@
     // 预览切换不修改已经确认的批量范围；目录被删除时从选择中剔除。
     const prior=previousSelection?.filter(d=>roots.includes(d));
     pendingSelection=new Set(prior?.length?prior:scope?[scope]:roots);
-    $('styleMode').value='individual';
-    $('styleMode').options[1].textContent=`统一 · ${styles[values().style]}`;
+    $('styleMode').value='shared';
+    $('styleMode').selectedOptions[0].textContent=`统一 · ${styles[values().style]}`;
     $('filter').hidden=roots.length<7;$('filter').value='';
     drawChoices();$('batch').showModal();$('choices').scrollTop=0;
   }
@@ -292,19 +401,26 @@
     $('filter').value='';drawChoices();
   };
   $('back').onclick=()=>$('batch').close();
+  function sharedDesign() {
+    const draft=values();
+    return Object.fromEntries(Object.keys(defaults).map(k=>[k,draft[k]]));
+  }
   $('generate').onclick=()=>{
     const selection=dirs().filter(d=>pendingSelection.has(d));if(!selection.length) return;
-    const draft=values();
-    const design=$('styleMode').value==='shared'?Object.fromEntries(Object.keys(defaults).map(k=>[k,draft[k]])):undefined;
+    const design=$('styleMode').value==='shared'?sharedDesign():undefined;
     $('batch').close();run(selection,design,true);
   };
   async function run(roots,design,remember=false) {
     if(!dirs().length){page('library');$('mediaDirs').focus();return;}
     if(!roots.length || busy || saving) return;
     const autoWrite=$('autoWrite').checked;
+    if(autoWrite && !$('versionWarning').hidden) return notify('请重启套件使新版生效后再应用封面');
     if(autoWrite) {
       const list=roots.map(label);
-      $('confirm').querySelector('p').textContent=`将替换 ${roots.length} 个媒体库的封面：${list.slice(0,5).join('、')}${list.length>5?'…':''}。`;
+      const auth=account();
+      const canLogin=auth.mediaUser && (auth.mediaPass ?? (passwordSaved && auth.mediaWebUrl===cfg.mediaWebUrl));
+      const action=canLogin?'设置自定义封面':'写入封面，保存影视账号后可自动应用';
+      $('confirm').querySelector('p').textContent=`将为 ${roots.length} 个媒体库${action}。${list.slice(0,5).join('、')}${list.length>5?'…':''}`;
       $('confirm').returnValue='';$('confirm').showModal();
       const confirmed=await new Promise(resolve=>$('confirm').onclose=()=>resolve($('confirm').returnValue==='yes'));
       if(!confirmed) return;
@@ -319,18 +435,21 @@
     } catch(e) {notify(e.message);busy=false;updateButtons();}
   }
   $('accept').onclick=()=>$('confirm').close('yes');$('cancel').onclick=()=>$('confirm').close();
-  $('run').onclick=pick;$('pickJobs').onclick=pick;$('runAll').onclick=()=>run(dirs());
+  $('run').onclick=pick;$('pickJobs').onclick=pick;$('runAll').onclick=()=>run(dirs(),dirs().length>1?sharedDesign():undefined);
   $('retryFailed').onclick=()=>run(failed,failedDesign);
-  const statusLabels={waiting:'等待中',rendering:'生成中',generated:'已生成',applying:'应用中',applied:'已应用',failed:'失败'};
+  const statusLabels={waiting:'等待中',rendering:'生成中',generated:'已生成',applying:'应用中',verifying:'核验中',applied:'已应用',pending:'待确认',failed:'失败'};
   function drawResults(result,running) {
     const entries=result?.entries||[],list=$('results');
-    const done=entries.filter(item=>['generated','applied','failed'].includes(item.status)).length;
-    $('status').textContent=running?`生成中 · ${done} / ${entries.length}`:result?'上次任务':'空闲';
+    const done=entries.filter(item=>['generated','applied','pending','failed'].includes(item.status)).length;
+    const phase=entries.some(e=>e.status==='rendering')?'生成中':entries.some(e=>e.status==='applying')?'应用中':entries.some(e=>e.status==='verifying')?'核验中':'生成中';
+    const count=phase==='核验中'?done:entries.filter(e=>!['waiting','rendering','applying'].includes(e.status)).length;
+    $('status').textContent=running?`${phase} · ${count} / ${entries.length}`:result?'上次任务':'空闲';
     $('status').classList.toggle('busy',running);
     $('libraries').textContent=entries.length||result?.libraries||'—';
     $('banners').textContent=result?.banners??'—';$('updates').textContent=result?.updates??'—';
     $('errors').textContent=result?.errors.length??'—';
-    failed=entries.filter(item=>item.status==='failed' && dirs().includes(item.root)).map(item=>item.root);
+    failed=entries.filter(item=>['failed','pending'].includes(item.status) && dirs().includes(item.root)).map(item=>item.root);
+    $('retryFailed').textContent=result?.pending?'重试未完成项':'重试失败项';
     failedDesign=result?.design?.style?result.design:undefined;
     $('retryFailed').hidden=running||!failed.length;
     list.hidden=!entries.length;
@@ -340,8 +459,8 @@
       const row=document.createElement('div'),name=document.createElement('span');
       const style=document.createElement('small'),status=document.createElement('b');
       row.title=item.root;row.dataset.status=item.status;name.textContent=item.name;
-      if(item.error || entries.some(other=>other!==item && other.name===item.name)) {
-        const info=document.createElement('small');info.textContent=item.error||item.root;name.append(info);
+      if(item.error || item.note || entries.some(other=>other!==item && other.name===item.name)) {
+        const info=document.createElement('small');info.textContent=item.error||item.note||item.root;name.append(info);
       }
       style.textContent=styles[item.style]||'';status.textContent=statusLabels[item.status];
       const thumb=styleThumb(item.style);
@@ -366,7 +485,7 @@
       for(const entry of items) {
         const row=document.createElement('div');
         const time=new Date(entry.at).toLocaleString('zh-CN',{hour12:false});
-        for(const text of [`${time} · ${triggers[entry.trigger]||'手动'}`,`生成 ${entry.banners} · 已应用 ${entry.updates} · 失败 ${entry.errorCount} · ${(entry.durationMs/1000).toFixed(1)} 秒`]) {
+        for(const text of [`${time} · ${triggers[entry.trigger]||'手动'}`,`生成 ${entry.banners} · 已应用 ${entry.updates}${entry.pending?` · 待确认 ${entry.pending}`:''} · 失败 ${entry.errorCount} · ${(entry.durationMs/1000).toFixed(1)} 秒`]) {
           const span=document.createElement('span');span.textContent=text;row.append(span);
         }
         if(entry.errorCount) row.title=(entry.errorSample||[]).join('\n');
@@ -385,6 +504,7 @@
     const ticket=++statusVersion;
     try {
       const st=await api('status');if(ticket!==statusVersion) return;
+      checkVersion(st.version);
       if(st.lastRun!==historyLastRun) {historyLastRun=st.lastRun;showHistory();}
       busy=st.running;updateButtons();drawResults(st.currentResult||st.lastResult,busy);
       $('lastRun').textContent=!busy && st.lastRun?new Date(st.lastRun).toLocaleString('zh-CN'):'';
@@ -393,17 +513,22 @@
     finally {if(ticket===statusVersion) statusTimer=setTimeout(refresh,busy?850:5000);}
   }
   async function init() {
-    const data=await api('config');cfg={...defaults,...data.cfg};passwordSaved=data.hasPassword;demo=cfg.previewTitles||{};
+    const data=await api('config');checkVersion(data.version);cfg={...defaults,...data.cfg};passwordSaved=data.hasPassword;demo=cfg.previewTitles||{};
     if(!Object.hasOwn(styles,cfg.style)) cfg.style=['minimal','wide','gradient','fullscreen','glass'].includes(cfg.style)?'backdrop':'cards';
     for(const key of ['mediaWebUrl','mediaUser','outputDir','cron']) $(key).value=cfg[key]||'';
     const interval=String(cfg.watchIntervalMin || 3);
     if (![...$('watchIntervalMin').options].some(o=>o.value===interval)) $('watchIntervalMin').add(new Option(`每 ${interval} 分钟`,interval));
     $('watchIntervalMin').value=interval;
     for(const key of ['autoWrite','enabled','watchEnabled']) $(key).checked=!!cfg[key];
-    $('mediaDirs').value=cfg.mediaDirs.join('\n');passPlaceholder();
+    showGroups(cfg.mediaDirs.map(root=>({name:cfg.mediaNames[root],paths:cfg.mediaSources?.[root]||[root]})));
+    passPlaceholder();
     const daily=/^(\d+) (\d+) \* \* \*$/.exec(cfg.cron);
     $('period').value=daily?'daily':'cron';if(daily)$('time').value=`${daily[2].padStart(2,'0')}:${daily[1].padStart(2,'0')}`;
     schedule();scope=dirs()[0]||'';syncScope();paint();preview(0);refresh();
+    if(data.repaired?.length) {
+      changed();
+      notify(`已修复 ${data.repaired.length} 个库的拼接目录，请核对后保存`);
+    }
   }
   init().catch(e=>{notify(e.message);$('studio').inert=true;$('previewError').hidden=false;$('previewError').querySelector('span').textContent=e.message;$('retry').hidden=true;});
 })();

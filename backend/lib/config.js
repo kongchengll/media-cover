@@ -6,6 +6,7 @@
 const fs = require("fs");
 const path = require("path");
 
+const {repairLegacyGroups} = require('./library-paths');
 const ROOT = __dirname;
 const DEFAULT_CONFIG = {
   enabled: false,
@@ -15,6 +16,7 @@ const DEFAULT_CONFIG = {
   autoWrite: false,
   libraryOptions: {},
   mediaNames: {},
+  mediaSources: {},
   mediaWebUrl: "http://localhost:8005",
   cron: "0 1 * * *",
   mediaDirs: [],
@@ -51,11 +53,15 @@ function configPath() {
   return path.join(configDir(), "config.json");
 }
 
-function loadConfig() {
+function loadConfig(changes) {
   try {
     if (fs.existsSync(configPath())) {
       const raw = JSON.parse(fs.readFileSync(configPath(), "utf8"));
-      return { ...DEFAULT_CONFIG, ...raw };
+      const cfg = { ...DEFAULT_CONFIG, ...raw };
+      delete cfg.animated; // 忽略早期测试包保存的旧开关。
+      // 只在内存中修正。用户保存设置时再原子写入配置文件。
+      try { return repairLegacyGroups(cfg,changes); }
+      catch (err) { console.error('[config] 保留原目录配置',err.message);return cfg; }
     }
   } catch (e) {
     console.error("[config] 读取配置失败，使用默认配置", e.message);
