@@ -34,10 +34,17 @@ const web=http.createServer((req,res)=>{
       <label class="semi-radio"><input type="radio" name="type" ${custom?'':'checked'}>默认</label></article>
       <article><div class="library-card-root inset-0" onclick="upload.click()"><img src="${mode==='upload'&&!bytes?'/upload_poster_old.jpg':poster}"></div>
       <label class="semi-radio" ${mode==='ignore'?'onclick="return false"':''}><input id="choice" type="radio" name="type" ${custom?'checked':''}><span>自定义</span></label></article></section>
-      <input hidden type="file" id="upload" onchange="crop.hidden=false">
+      <input hidden type="file" id="upload" onchange="setTimeout(()=>crop.hidden=false,${mode==='scheduled'?2500:0})">
       <button onclick="commit()">确定</button></div>
-      <div role="dialog" id="crop" hidden><button onclick="crop.hidden=true;document.querySelector('input[type=radio]').checked=true">保存</button></div>
-      <script>async function commit(){await fetch('/commit/'+choice.checked,{method:'POST',body:upload.files[0]});choose.hidden=true}</script>`);
+      <div role="dialog" id="crop" hidden><button onclick="cropped=true;crop.hidden=true;document.querySelector('input[type=radio]').checked=true">保存</button></div>
+      <script>
+        let cropped=false;
+        async function commit(){
+          if(upload.files.length && !cropped)return fetch('/wrong');
+          await fetch('/commit/'+choice.checked,{method:'POST',body:upload.files[0]});
+          if(!${mode==='scheduled'})choose.hidden=true;
+        }
+      </script>`);
   }
   if(req.url===poster || req.url==='/upload_poster_renamed.webp') {
     const src=fs.readFileSync(path.join(root,'covers',fs.existsSync(path.join(root,'animated'))?'示例影视.gif':'示例影视.jpg'));
@@ -50,7 +57,7 @@ const web=http.createServer((req,res)=>{
   if(req.url==='/v') homeLoads++;
   if(req.url==='/v' && mode==='blob') return res.end(`<div class="library-card-root"><span class="card-title">示例影视</span><img id="image"></div><script>fetch('${poster}').then(r=>r.blob()).then(b=>image.src=URL.createObjectURL(b))</script>`);
   if(req.url==='/v' && mode==='rename') return res.end(`<div class="library-card-root"><strong>示例影视</strong><img src="/upload_poster_renamed.webp"></div>`);
-  if(req.url==='/v' && mode==='recover' && !bytes) return res.end(`<div class="library-card-root"><strong>示例影视</strong><img src="/old.jpg"></div>`);
+  if(req.url==='/v' && ['recover','scheduled'].includes(mode) && !bytes) return res.end(`<div class="library-card-root"><strong>示例影视</strong><img src="/old.jpg"></div>`);
   if(req.url==='/old.jpg') {res.setHeader('content-type','image/jpeg');return res.end(fs.readFileSync(path.join(backend,'samples','backdrop.jpg')));}
   if(req.url==='/v') return res.end(`<div class="library-card-root"><strong>示例影视</strong><img src="${custom?(mode==='stale'?'/upload_poster_old.jpg':poster):'/default.jpg'}"></div>`);
   res.end('');
@@ -127,6 +134,25 @@ try {
     const failed=await run('failed');assert.match(failed.error,mode==='wrong'?/不一致/:/同名/);
   }
   assert.equal(commits,8);console.log('PASS 网页上传到正确卡片，裁剪后重选，拦截目录不一致和重名');
+  // 走实际 cron 回调。裁剪框延迟出现，服务器已保存但编辑弹窗没有关闭。
+  fs.unlinkSync(path.join(root,'fallback'));
+  mode='scheduled';bytes=null;custom=true;
+  await api('config',{enabled:true,cron:'* * * * * *'});
+  const until=Date.now()+30000;
+  let started=false,scheduled;
+  while(Date.now()<until) {
+    const st=await api('status');
+    if(st.running && !started) {
+      started=true;
+      await api('config',{enabled:false});
+    }
+    if(!st.running && st.lastResult?.trigger==='scheduled') {scheduled=st.lastResult;break;}
+    await new Promise(resolve=>setTimeout(resolve,100));
+  }
+  assert.equal(scheduled?.updates,1,JSON.stringify(scheduled?.entries));
+  assert.equal(scheduled.pending,0);assert.equal(commits,9);assert.equal(wrong,0);
+  assert(bytes.equals(fs.readFileSync(scheduled.entries[0].output)));
+  console.log('PASS 定时触发、慢裁剪、提交后弹窗未关闭，首页独立核验成功且未重复上传');
 } finally {
   if(server && server.exitCode===null){const exited=once(server,'exit');server.kill();await exited;}
   web.close();

@@ -24,8 +24,7 @@ function readRows(target) {
   if (!target) return result;
   if (result.length!==1) throw new Error(result.length?'影视中存在同名媒体库':'影视中未找到对应媒体库');
   const {name,text,row}=result[0];
-  if (target.text===undefined) return {name,text};
-  if (text!==target.text) throw new Error('媒体库目录已变化，请重新读取');
+  if (!target.menu) return {name,text};
   let buttons=row.querySelectorAll('button[aria-haspopup="true"],button[aria-haspopup="menu"],[role="button"][aria-haspopup="menu"]');
   if (!buttons.length) {
     buttons=[...row.querySelectorAll('button,[role="button"]')].filter(el=>{
@@ -34,7 +33,8 @@ function readRows(target) {
     });
   }
   if (buttons.length!==1) throw new Error('无法唯一定位媒体库的编辑菜单');
-  return buttons[0];
+  // 同一次 DOM 读取中绑定目录和按钮，由调用方核对这一刻的实际路径集合。
+  return {name,text,button:buttons[0]};
 }
 
 function splitFolders(text) {

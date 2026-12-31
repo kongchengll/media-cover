@@ -127,7 +127,10 @@ function createCoverSession(credentials) {
       const job={...opts,baseUrl,uploaded:!expectedPoster,sample:await thumb(image),digest:digest(image)};
       if(!job.uploaded) return job;
       try {await submit(page,job,true);}
-      catch(err) {throw new Error(safeReason(err,job.stage));}
+      catch(err) {
+        if(!job.uploadSubmitted) throw new Error(safeReason(err,job.stage));
+        job.failure=safeReason(err,job.stage);
+      }
       return job;
     },
     async verify(jobs,progress) {
@@ -155,10 +158,14 @@ async function openCoverEditor(page,job) {
       const row=await page.evaluate(readRows,{name:libraryName});
       verifyWebLibrary(row,expectedPaths);
       job.stage='打开媒体库菜单';
-      const menu=await page.evaluateHandle(readRows,row);
+      const menu=await page.evaluateHandle(readRows,{name:libraryName,menu:true});
+      let button;
       let direct;
       try {
-        const button=menu.asElement();
+        const current=await menu.evaluate(({name,text})=>({name,text}));
+        // 表格异步刷新可能只改变顺序、换行或尾斜杠，仍须逐项核实全部目录。
+        if(current.text!==row.text) verifyWebLibrary(current,expectedPaths);
+        button=await menu.getProperty('button');
         direct=await button.evaluate(el=>{
           el.scrollIntoView({block:'center',inline:'nearest',behavior:'instant'});
           const caption=el.getAttribute('aria-label')||el.title||el.textContent;
@@ -166,7 +173,7 @@ async function openCoverEditor(page,job) {
         });
         if(attempt) await button.hover({timeout:2000});
         await button.click({timeout:attempt?5000:3000});
-      } finally {await menu.dispose();}
+      } finally {await button?.dispose();await menu.dispose();}
       if(!direct) {
         job.stage='查找编辑封面入口';
         const text=/^\s*(?:编辑|更换|修改)\s*(?:媒体库\s*)?封面\s*$/;
@@ -231,27 +238,52 @@ async function customCard({label}) {
     const cards=matches('[class*="library-card-root"]');
     const candidates=cards.length?cards:matches('[class*="inset-0"],img');
     if (!candidates.length) return null;
-    const node=candidates[0], box=node.getBoundingClientRect();
+    const node=candidates.sort((a,b)=>b.getBoundingClientRect().bottom-a.getBoundingClientRect().bottom)[0];
+    node.scrollIntoView({block:'center',inline:'nearest',behavior:'instant'});
+    const box=node.getBoundingClientRect();
     return {x:box.left+box.width/2,y:box.top+box.height/2};
   });
 }
 
-async function uploadCover(page,editor,file) {
-  await editor.label.click({trial:true,timeout:3000});
-  const pos=await customCard(editor);
-  if (!pos) throw new Error('未定位到自定义卡片');
-  await page.mouse.move(pos.x,pos.y);
-  const [chooser]=await Promise.all([
-    page.waitForEvent('filechooser',{timeout:5000}),
-    page.mouse.click(pos.x,pos.y),
-  ]);
-  await chooser.setFiles(file);
+async function chooseFile(page,editor,job) {
+  // 只在还没有选择文件时重试。弹窗动画或悬停遮罩可能吞掉第一次点击。
+  for(let attempt=0;attempt<2;attempt++) {
+    await editor.label.click({trial:true,timeout:3000});
+    const pos=await customCard(editor);
+    if (!pos) throw new Error('未定位到自定义卡片');
+    await page.mouse.move(pos.x,pos.y);
+    await page.waitForTimeout(attempt?300:100);
+    const target=await customCard(editor);
+    if(!target) throw new Error('未定位到自定义卡片');
+    try {
+      const [chooser]=await Promise.all([
+        page.waitForEvent('filechooser',{timeout:attempt?4000:1800}),
+        page.mouse.click(target.x,target.y),
+      ]);
+      return chooser;
+    } catch(err) {
+      if(attempt || err.name!=='TimeoutError') throw err;
+      job.progress?.(job,'文件选择器未打开，正在重新定位自定义卡片');
+    }
+  }
+}
+
+async function uploadCover(page,editor,file,job) {
+  job.stage='打开文件选择器';
+  const chooser=await chooseFile(page,editor,job);
+  job.stage='上传封面';
+  await chooser.setFiles(file,{timeout:12000});
   const save=page.locator('[role="dialog"]:visible,[aria-modal="true"]:visible,.semi-modal-content:visible').getByRole('button',{name:/^保\s*存$/});
-  const crop=await save.waitFor({timeout:2200}).then(()=>true,()=>false);
+  job.stage='保存裁剪';
+  const crop=await save.waitFor({timeout:5000}).then(()=>true,err=>{
+    if(err.name!=='TimeoutError') throw err;
+    return false;
+  });
   if (crop) {
     await save.click({timeout:10000});
     await save.waitFor({state:'hidden',timeout:15000});
   }
+  job.stage='复核自定义';
   await editor.dialog.waitFor({timeout:10000});
   await selectCustom(editor);
 }
@@ -268,10 +300,12 @@ async function submit(page,job,upload) {
     if(digest(buffer)!==job.digest) throw new Error('封面文件已变化，请重新生成');
     const name=path.basename(job.imagePath);
     const mimeType={'.jpg':'image/jpeg','.gif':'image/gif','.png':'image/png'}[path.extname(name)];
-    await uploadCover(page,editor,{name,mimeType,buffer});
+    await uploadCover(page,editor,{name,mimeType,buffer},job);
   }
   job.stage='提交封面';
   await editor.dialog.getByRole('button',{name:/^确\s*定$/}).click({timeout:5000});
+  // 确定已点击，弹窗关闭或复核超时也不能再次上传，交给首页判定。
+  if(upload) job.uploadSubmitted=true;
   await editor.dialog.waitFor({state:'hidden',timeout:8000});
   const saved=await openCoverEditor(page,job);
   job.stage='复核自定义';
@@ -377,9 +411,25 @@ const reasons={
   unreadable:'未读到影视首页的封面内容',static:'影视首页仅返回静态图，动态效果未生效',
   different:'影视首页仍显示其他封面',
 };
+
+// 影视提交后可能仍在生成缩略图。整批共用退避时间，只读复查，不重新上传。
+async function recheckSubmitted(page,baseUrl,jobs,progress) {
+  let waiting=jobs.filter(job=>job.uploadSubmitted);
+  for(const [round,delay] of [500,1200,2200].entries()) {
+    // 离线和缺卡片时单次检查本身已有超时，最多额外检查一次。
+    waiting=waiting.filter(job=>['different','broken','unreadable'].includes(job.status) ||
+      (round===0 && ['loading','missing','offline'].includes(job.status)));
+    if(!waiting.length) return;
+    if(round===1) for(const job of waiting) progress(job,'封面已提交，正在复查影视首页');
+    await page.waitForTimeout(delay);
+    await inspectHome(page,baseUrl,waiting);
+  }
+}
+
 async function verifyBatch(page,baseUrl,jobs,progress) {
   // 直写后先检查真实展示结果。已经生效时无需打开菜单，也不依赖飞牛的编辑弹窗。
   await inspectHome(page,baseUrl,jobs);
+  await recheckSubmitted(page,baseUrl,jobs,progress);
   function finish(job,result) {
     job.result=result;
     progress(job);
@@ -392,10 +442,8 @@ async function verifyBatch(page,baseUrl,jobs,progress) {
   const retry=[];
   for(const job of jobs) {
     if(accepted(job)) continue;
-    if(job.uploaded || job.status==='static') {
-      if(['different','broken','static'].includes(job.status)) retry.push(job);
-      continue;
-    }
+    if(job.uploaded) continue;
+    if(job.status==='static') {retry.push(job);continue;}
     if(job.status==='ambiguous') continue;
     job.progress=progress;
     job.wasStale=['different','broken'].includes(job.status);
@@ -421,19 +469,17 @@ async function verifyBatch(page,baseUrl,jobs,progress) {
     progress(job,'首页未更新，正在通过影视网页补传');
     try {
       await submit(page,job,true);
-      job.uploaded=true;
-      uploaded.push(job);
     } catch(err) {
       job.failure=`网页补传失败，${safeReason(err,job.stage)}`;
+    }
+    if(job.uploadSubmitted) {
+      job.uploaded=true;
+      uploaded.push(job);
     }
   }
   if(uploaded.length) {
     await inspectHome(page,baseUrl,uploaded);
-    const delayed=uploaded.filter(job=>['different','broken'].includes(job.status));
-    if(delayed.length) {
-      await page.waitForTimeout(500);
-      await inspectHome(page,baseUrl,delayed);
-    }
+    await recheckSubmitted(page,baseUrl,uploaded,progress);
   }
   for(const job of jobs) {
     if(job.result) continue;
@@ -448,7 +494,7 @@ async function verifyBatch(page,baseUrl,jobs,progress) {
 
 function safeReason(err,stage) {
   const reason=String(err.message||'').split('\n')[0].replace(/^page\.evaluate(?:Handle)?: Error: /,'');
-  if(/^(影视|媒体库|无法|未能|缺少|自定义|浏览器|未定位|首页|封面文件|打开编辑封面|加载媒体库设置|打开媒体库菜单|查找编辑封面入口|选择自定义|提交封面|复核自定义|上传封面)/.test(reason)) return reason;
+  if(/^(影视|媒体库|无法|未能|缺少|自定义|浏览器|未定位|首页|封面文件|打开编辑封面|加载媒体库设置|打开媒体库菜单|查找编辑封面入口|选择自定义|提交封面|复核自定义|打开文件选择器|保存裁剪|上传封面)/.test(reason)) return reason;
   return `${stage}${/timeout/i.test(reason)?'超时':'失败'}`;
 }
 
